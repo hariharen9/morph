@@ -195,3 +195,29 @@ def test_models_3d_to_image(dummy_files):
     
     assert result.output.exists()
     assert result.output.stat().st_size > 0
+
+
+def test_gtk3_dependency_check(mocker):
+    from morph.deps import check
+    
+    # 1. Mock ctypes.util.find_library to return a path (meaning installed)
+    mock_find = mocker.patch("ctypes.util.find_library", return_value="some_gobject_lib")
+    status = check("gtk3")
+    assert status.installed is True
+    
+    # 2. Mock ctypes to fail and verify status is not installed, winget command is correct
+    mock_find.return_value = None
+    
+    # We mock __import__ to fail for weasyprint specifically to simulate it missing/broken
+    orig_import = __import__
+    def mock_import(name, *args, **kwargs):
+        if name == "weasyprint":
+            raise ImportError
+        return orig_import(name, *args, **kwargs)
+        
+    mocker.patch("builtins.__import__", side_effect=mock_import)
+    
+    status_missing = check("gtk3")
+    assert status_missing.installed is False
+    assert "tschoonj.GTKForWindows" in status_missing.install_cmd
+

@@ -51,7 +51,16 @@ def _available_pdf_engines() -> list[str]:
     at render time) — see _pandoc_convert's fallback loop for how that's
     handled.
     """
-    return [e for e in _PDF_ENGINES if shutil.which(e)]
+    engines = []
+    for e in _PDF_ENGINES:
+        if e == "weasyprint":
+            try:
+                import weasyprint
+            except (ImportError, OSError):
+                continue
+        if shutil.which(e):
+            engines.append(e)
+    return engines
 
 
 def _run_pandoc(input_path: Path, output_path: Path, *, src_fmt: str, dst_fmt: str,

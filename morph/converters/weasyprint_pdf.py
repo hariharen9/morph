@@ -43,9 +43,10 @@ def _require_weasyprint():
     try:
         import weasyprint
         return weasyprint
-    except ImportError:
+    except (ImportError, OSError) as e:
         raise RuntimeError(
             "weasyprint is required for CSS-faithful HTML → PDF rendering.\n"
+            f"Error details: {e}\n"
             "Install it with: pip install weasyprint\n"
             "Linux also needs: sudo apt install libpango-1.0-0 libpangoft2-1.0-0"
         )
@@ -54,6 +55,7 @@ def _require_weasyprint():
 @register(
     "html", "pdf",
     backend="weasyprint",
+    requires_binary="gtk3",
     family="document",
     description="html -> pdf (CSS-faithful rendering via WeasyPrint)",
     lossy=False,
@@ -73,7 +75,7 @@ def html_to_pdf(
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     # Default base URL to the file's directory so relative assets resolve
-    resolved_base = base_url or input_path.parent.as_uri()
+    resolved_base = base_url or input_path.resolve().parent.as_uri()
 
     extra_css = []
     if stylesheets:

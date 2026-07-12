@@ -62,6 +62,7 @@ _PACKAGE_NAMES: dict[str, dict[str, str]] = {
         "choco": "libreoffice-fresh",
     },
     "playwright": {"winget": "chromium", "apt": "chromium", "brew": "chromium", "dnf": "chromium", "pacman": "chromium", "scoop": "chromium"},
+    "wkhtmltopdf": {"winget": "wkhtmltopdf.wkhtmltox"},
 }
 
 # extra one-line context shown to the user about *why* they need this
@@ -87,6 +88,7 @@ _WHY = {
     "pyzbar": "decodes QR codes and barcodes from images",
     "markdownify": "converts HTML to Markdown preserving tables, code blocks, and document structure",
     "weasyprint": "renders HTML+CSS directly to PDF — faithful to modern CSS (flexbox, grid, custom fonts)",
+    "gtk3": "provides Cairo/Pango/GObject libraries (required by WeasyPrint for PDF rendering)",
 }
 
 
@@ -122,6 +124,52 @@ def is_installed(binary: str) -> bool:
 
 
 def check(binary: str) -> DependencyStatus:
+    if binary == "gtk3":
+        import ctypes.util
+        import platform
+        installed = False
+        try:
+            if platform.system() == "Windows":
+                _refresh_windows_path()
+            lib = ctypes.util.find_library("gobject-2.0") or ctypes.util.find_library("libgobject-2.0-0")
+            if lib:
+                installed = True
+            else:
+                import weasyprint
+                installed = True
+        except Exception:
+            pass
+
+        if installed:
+            return DependencyStatus(binary, True, None, None)
+
+        system = platform.system()
+        if system == "Windows":
+            mgr = "winget"
+            cmd = "winget install tschoonj.GTKForWindows"
+            active_mgr = detect_package_manager()
+            if active_mgr == "choco":
+                mgr = "choco"
+                cmd = "choco install gtk-runtime -y"
+            elif active_mgr == "scoop":
+                mgr = "scoop"
+                cmd = "scoop install gtk"
+        elif system == "Darwin":
+            mgr = "brew"
+            cmd = "brew install pango cairo"
+        else:
+            mgr = "apt"
+            cmd = "sudo apt install -y libpango-1.0-0 libpangoft2-1.0-0"
+            active_mgr = detect_package_manager()
+            if active_mgr == "pacman":
+                mgr = "pacman"
+                cmd = "sudo pacman -S --noconfirm pango cairo"
+            elif active_mgr == "dnf":
+                mgr = "dnf"
+                cmd = "sudo dnf install -y pango cairo"
+
+        return DependencyStatus(binary, False, mgr, cmd)
+
     if binary == "playwright":
         installed = False
         has_cli = is_installed("playwright")
@@ -234,6 +282,8 @@ def _refresh_windows_path() -> None:
     well_known = [
         r"C:\Program Files\Tesseract-OCR",
         r"C:\Program Files (x86)\Tesseract-OCR",
+        r"C:\Program Files\wkhtmltopdf\bin",
+        r"C:\Program Files (x86)\wkhtmltopdf\bin",
     ]
     for p in well_known:
         if os.path.exists(p) and p not in new_paths:
