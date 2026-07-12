@@ -48,6 +48,7 @@ dependencies = [
     "pyzbar>=0.1.9",
     "markdownify>=0.13.0",
     "weasyprint>=62.0",
+    "customtkinter>=5.2.2",
 ]
 
 [project.scripts]

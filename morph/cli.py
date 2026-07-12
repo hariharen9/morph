@@ -943,6 +943,19 @@ def deps_cmd() -> None:
     console.print(tbl)
 
 
+# ── gui ───────────────────────────────────────────────────────────────────────
+
+@app.command("gui", help="Launch the graphical user interface (GUI).")
+def gui_cmd() -> None:
+    try:
+        from .gui import run_gui
+        run_gui()
+    except ImportError as e:
+        console.print(f"[error]✗ Could not launch GUI:[/error] {e}")
+        console.print("[dim]Make sure you have customtkinter installed: pip install customtkinter[/dim]")
+        raise typer.Exit(1)
+
+
 # ── entry point ───────────────────────────────────────────────────────────────
 
 @app.callback(invoke_without_command=True)
