@@ -49,3 +49,4 @@ htmlcov/
 # Test / temp output files
 *.xlsx
 *.csv
+testfolder/

@@ -319,12 +319,14 @@ def _pdf_to_docx(
     Converter = _require_pdf2docx()
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    start = (page - 1) if page else None
-    end   = page if page else None
+    kwargs = {}
+    if page is not None:
+        kwargs["start"] = page - 1
+        kwargs["end"] = page
 
     cv = Converter(str(input_path), password=password or "")
     try:
-        cv.convert(str(output_path), start=start, end=end)
+        cv.convert(str(output_path), **kwargs)
     finally:
         cv.close()
 
