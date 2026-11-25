@@ -443,7 +443,7 @@ def run_cmd(
             
         extra_str = f"  ({', '.join(extras)})" if extras else ""
         console.print(f"[success]✓ Done![/success]  → [accent]{output_file}[/accent]{extra_str}")
-        console.print("\n[dim]Built with 💖 by [link=https://hariharen.site]Hariharen[/link][/dim]\n")
+        console.print("\n[dim]Built with 💖 by [link=https://hariharen.space]Hariharen[/link][/dim]\n")
 
 
 # ── batch ─────────────────────────────────────────────────────────────────────
@@ -550,7 +550,7 @@ def batch_cmd(
         quiet=quiet,
     )
 
-    console.print("\n[dim]Built with 💖 by [link=https://hariharen.site]Hariharen[/link][/dim]\n")
+    console.print("\n[dim]Built with 💖 by [link=https://hariharen.space]Hariharen[/link][/dim]\n")
     raise typer.Exit(0 if result.failed == 0 else 1)
 
 
@@ -708,7 +708,7 @@ def pack_cmd(
             f"[success]✓ Done![/success]  → [accent]{output_path}[/accent]"
             f"  ({len(collected)} files, {size_kb:.1f} KB, {elapsed:.2f}s)"
         )
-        console.print("\n[dim]Built with 💖 by [link=https://hariharen.site]Hariharen[/link][/dim]\n")
+        console.print("\n[dim]Built with 💖 by [link=https://hariharen.space]Hariharen[/link][/dim]\n")
 
 
 # ── formats ───────────────────────────────────────────────────────────────────
