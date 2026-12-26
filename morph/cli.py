@@ -81,7 +81,7 @@ def _get_version() -> str:
             return importlib.metadata.version(pkg)
         except importlib.metadata.PackageNotFoundError:
             continue
-    return "1.0.4"
+    return "1.1.0"
 
 
 def _fmt_bytes(n: int) -> str:

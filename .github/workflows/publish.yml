@@ -11,9 +11,7 @@ permissions:
 jobs:
   pypi-publish:
     name: Build and publish Python package
-    if: false
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

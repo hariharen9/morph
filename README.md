@@ -103,6 +103,31 @@ morph deps install ffmpeg
 
 ## 🚀 Quickstart & Real-World Examples
 
+### 🔍 Transparency, Routing & Verification
+Inspect routes, choose alternate backends/intents, verify outputs, or script with JSON.
+
+```bash
+# Preview the chosen route, lossiness, caveats, and alternates without running
+morph data.csv data.xlsx --explain
+
+# Stream exact backend commands and fallback warnings live
+morph report.md report.pdf --verbose
+
+# Disambiguate OCR vs QR/barcode decoding on images
+morph scan.png text.txt --intent ocr
+morph qr.png decoded.txt --intent qr
+
+# Force a specific backend (e.g., pandoc vs weasyprint)
+morph page.html page.pdf --backend weasyprint
+
+# Machine-readable JSON output & SHA-256 verification
+morph data.csv data.json --verify --json
+
+# Safely preview and undo the last conversion (protects source & modified files)
+morph undo --dry-run
+morph undo
+```
+
 ### 📊 Data Processing
 Switch between analytical formats effortlessly.
 
@@ -213,6 +238,8 @@ During batch conversions, `morph` displays a live status table:
 ---
 
 ## 🗂️ Supported Formats
+
+> See the complete auto-generated matrix of **109 formats and 859 routes** (with alternate backends, intents, lossiness levels, and caveats) in [FORMATS.md](FORMATS.md).
 
 | Domain | Formats | Backend |
 |---|---|---|
