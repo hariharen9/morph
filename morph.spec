@@ -1,12 +1,22 @@
 # -*- mode: python ; coding: utf-8 -*-
+from PyInstaller.utils.hooks import collect_submodules
 
+converter_imports = collect_submodules('morph.converters')
+hidden = converter_imports + [
+    'morph.config',
+    'morph.context',
+    'morph.engine',
+    'morph.ui_helpers',
+    'morph.tui',
+    'morph.gui',
+]
 
 a = Analysis(
-    ['morph\\cli.py'],
+    ['morph/cli.py'],
     pathex=[],
     binaries=[],
     datas=[],
-    hiddenimports=[],
+    hiddenimports=hidden,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

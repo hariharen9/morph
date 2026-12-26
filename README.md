@@ -36,16 +36,16 @@ Whether you are rendering a 3D `.blend` file to a `.png`, scraping a Wikipedia a
 ## ✨ Features
 
 - **One Universal Verb.** `morph <input> <output>`. That's it. Omit the output, and `morph` acts as a wizard, presenting you with an interactive menu of all possible destination formats.
-- **Undo.** Made a mistake? Convert a massive 1,000-file directory by accident? Just type `morph undo` and watch it instantly delete the generated files and revert your history.
-- **Smart Multi-Hop Graph Routing.** No direct `csv → yaml` converter? `morph` automatically finds the `csv → json → yaml` route. When crossing wild paradigms (e.g. Markdown → SQLite), `morph` explicitly hints its logic (like `extracts tabular data only`).
-- **Contextual Intelligence.** Run `morph data.csv data.xlsx --help` and you'll *only* see flags relevant to that specific pair (like `--table-style` or `--freeze-cols`). Run it on a video file, and you'll see bitrate and framerate controls instead.
-- **Output Verification.** Pass the `--verify` flag to calculate and display the exact SHA-256 checksum of the resulting file right alongside the success message.
-- **Transparent Remote Downloads.** Pass any `http://` link and `morph` handles the rest. It uses `trafilatura` to scrape web articles into clean Markdown, or `yt-dlp` to natively download high-quality media (`morph <url> --audio`).
-- **Batch Processing Engine.** `morph batch '*.mp4' mp3` converts files concurrently with a live progress table, smart skip logic (`--newer-only`, `--skip-existing`), and output structure mirroring.
-- **Pack Command.** Run `morph pack *.png output.zip` to collect any number of files, globs, or directories into a single archive (zip/7z/tar.gz), with auto-stripped common paths.
-- **Interactive TUI.** Type `morph` with no arguments to launch a stunning, keyboard-driven Textual UI. Navigate your filesystem, preview conversion options, and watch live progress bars without touching your mouse.
-- **Automated Dependency Management.** Missing `ffmpeg` or `pandoc`? `morph` detects your OS and package manager (brew/apt/winget/etc.), shows you the exact install command, and asks before running it. Massive dependencies (like 3D rendering engines) are cleanly isolated as optional extras!
-- **Pluggable Architecture.** Drop a Python script in `morph/converters/`, add a `@register` decorator, and it's instantly live in the routing graph.
+- **Smart Multi-Edge Weighted Routing.** Multiple backends and intents can coexist cleanly (for example, `png → txt` supports both Tesseract **OCR** and `pyzbar` **QR/barcode** decoding; `html → pdf` supports both WeasyPrint and Pandoc). Cost-aware routing prefers direct, lossless, high-priority, same-domain routes, and lets you override with `--backend` or `--intent`.
+- **100% Route & Execution Transparency.** Pass `--explain` to inspect the exact chosen route, lossiness level, caveats, required tools, and alternate routes before running. Pass `--verbose` to stream the exact backend commands executed (`ffmpeg`, `pandoc`, etc.) and any fallback warnings. Pass `--json` on `run`, `batch`, `formats`, `deps`, `doctor`, or `history` for clean machine-readable output.
+- **Atomic Safe Writes & Safe Undo.** Single-file outputs write to a temp file and atomically replace on success — no corrupt 0-byte leftovers on failure. Multi-output conversions (like multi-sheet `xlsx → csv`) track *every* created file. Run `morph undo --dry-run` to preview, and `morph undo` safely protects source files and keeps outputs modified after conversion (unless `--include-modified`).
+- **Scoped Configuration (`~/.morphrc`).** Run `morph config` to generate a scoped config with `global`, `family`, `backend`, and `route` sections so options sharing names (`quality`, `fps`, `password`) never clobber each other. Inspect anytime with `morph config --show`.
+- **Runtime Health Doctor.** Run `morph doctor` to inspect every external tool's version/path, Python library capabilities, and routing graph invariants. Install missing tools explicitly with `morph deps install <tool>`.
+- **Output Verification & Collision Policies.** Use `--verify` for SHA-256 checksums and `--if-exists overwrite|skip|rename` to control collisions.
+- **Batch Processing Engine.** `morph batch '*.mp4' mp3` converts concurrently via the shared engine with pre-flight collision detection, per-route option parsing, live Rich progress, `-y` auto-confirm, `--verify`, `--json`, and `Ctrl+C` cancellation.
+- **Pack Command.** Run `morph pack *.png output.zip` (supports `--strip-top-level`, `--dry-run`, `--recursive`, and cross-drive Windows paths).
+- **Unified TUI & GUI.** Launch the keyboard-first Textual TUI (`morph`) or CustomTkinter GUI (`morph gui`) — both run on the same shared `morph/engine.py` with route/backend switchers, transparency logs, history/undo, inline validation, cancellation, and safe argv-based dependency installers.
+- **Transparent Remote Downloads.** Pass media URLs directly (`morph https://youtube.com/... video.mp4 --audio`) or use `morph -d <url>` for `yt-dlp`; pass article URLs to scrape via `trafilatura`/`markdownify` (or `--js` with `morphconv[web]`).
 - **Local-First & Private.** No cloud uploads. No API keys. Everything runs on your machine.
 
 ---
@@ -94,7 +94,9 @@ For domain-specific external binaries (e.g., `ffmpeg`, `pandoc`), you don't need
 
 To see your current system dependencies at any time:
 ```bash
+morph doctor
 morph deps
+morph deps install ffmpeg
 ```
 
 ---
@@ -243,16 +245,18 @@ The magic of `morph` lies in its modular graph architecture.
 
 ```text
 morph/
-├── cli.py                # Command dispatch (run, batch, formats, history, deps)
-├── registry.py           # BFS Routing graph & registration logic
-├── tui.py                # Textual keyboard-driven TUI
-└── converters/
-    ├── __init__.py       # Auto-discovers all modules
-    ├── documents.py      # pandoc engine
-    ├── images.py         # Pillow engine
-    ├── models_3d.py      # Blender/bpy engine
-    ├── web.py            # trafilatura / crawl4ai engine
-    └── vtracer_converter.py  # Raster-to-SVG vectorization
+├── cli.py                # Typer CLI (run, batch, pack, formats, history, undo, deps, doctor, config, gui)
+├── engine.py             # Shared planning & atomic execution engine + structured events
+├── registry.py           # Multi-edge weighted Dijkstra router (intents, priority, lossiness, caveats)
+├── config.py             # Scoped ~/.morphrc loader & generator (route > backend > family > global)
+├── context.py            # Per-hop command & warning collector (contextvars)
+├── deps.py               # OS binary detection, argv-safe installer & runtime doctor
+├── batch.py              # Parallel batch runner with collision detection & per-route options
+├── history.py            # Thread-safe multi-output JSONL history & safe undo
+├── ui_helpers.py         # Shared UI formatting, validation & argv-safe install runner
+├── tui.py                # Textual keyboard-driven TUI (Convert, History/Undo, Deps/Doctor)
+├── gui.py                # CustomTkinter desktop GUI (Convert, Batch, Pack, History, Formats, Deps)
+└── converters/           # Auto-discovered converter plugins
 ```
 
 ### Adding a new conversion is trivial

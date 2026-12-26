@@ -75,7 +75,21 @@ jobs:
         run: pip install pyinstaller
           
       - name: Build Executable
-        run: pyinstaller --onefile --name morph morph/cli.py
+        run: pyinstaller morph.spec
+
+      - name: Smoke Test Executable (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          ./dist/morph --version
+          ./dist/morph formats --json > /dev/null
+          ./dist/morph doctor --json > /dev/null
+
+      - name: Smoke Test Executable (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          .\dist\morph.exe --version
+          .\dist\morph.exe formats --json > $null
+          .\dist\morph.exe doctor --json > $null
 
       - name: Package Unix Binary
         if: runner.os != 'Windows'
