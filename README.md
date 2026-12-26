@@ -239,7 +239,31 @@ During batch conversions, `morph` displays a live status table:
 
 ## 🗂️ Supported Formats
 
-> See the complete auto-generated matrix of **109 formats and 859 routes** (with alternate backends, intents, lossiness levels, and caveats) in [FORMATS.md](FORMATS.md).
+> - **Interactive visual map:** open [docs/formats-map.html](docs/formats-map.html) in any browser to explore routes, SVG hub graphs, the From × To heatmap matrix, alternate backends/intents, and copyable commands.
+> - **Full Markdown table:** see [FORMATS.md](FORMATS.md) (**109 formats, 859 total edges** incl. alternates).
+
+```mermaid
+flowchart LR
+    URL["Web / Media URLs"] -->|"trafilatura / markdownify / crawl4ai"| DOC["Documents (md, html, docx, odt, rtf, latex, rst, ...)"]
+    URL -->|"yt-dlp"| MEDIA["Audio & Video (mp3, wav, flac, mp4, mkv, ...)"]
+    OFFICE["Legacy Office (doc, xls, ppt)"] -->|"LibreOffice"| DOC
+    OFFICE -->|"LibreOffice"| DATA["Data (csv, xlsx, json, yaml, toml, parquet, sqlite, xml, ...)"]
+    EBOOK["Ebooks (epub, mobi, azw3)"] <-->|"Calibre / Pandoc"| DOC
+    NB["Notebooks (ipynb)"] -->|"nbconvert"| DOC
+    DOC <-->|"PyMuPDF / pdfplumber / pdf2docx / WeasyPrint"| PDF["PDF"]
+    DOC <-->|"CSV/HTML/JSON tables"| DATA
+    MEDIA -->|"ffmpeg"| SUB["Subtitles (srt, vtt, ass, ssa, sub, sami)"]
+    MEDIA -->|"ffmpeg 2-pass palette"| IMG["Images (png, jpg, webp, gif, heic, avif, ico, ...)"]
+    RAW["Camera RAW (cr2, nef, arw, dng, ...)"] -->|"rawpy / LibRaw"| IMG
+    MODEL["3D Models (blend, fbx, glb, gltf, obj, stl)"] -->|"bpy render"| IMG
+    IMG -->|"vtracer / cairosvg"| SVG["SVG"]
+    IMG -->|"Tesseract OCR (--intent ocr)"| TXT["Plain Text"]
+    IMG -->|"pyzbar (--intent qr)"| TXT
+    TXT -->|"qrcode (--intent qr)"| IMG
+    PDF -->|"PyMuPDF / img2pdf"| IMG
+    ARCH["Archives (zip, 7z, tar.*, rar*)"]
+    FONT["Fonts (ttf, otf, woff, woff2)"]
+```
 
 | Domain | Formats | Backend |
 |---|---|---|
