@@ -60,6 +60,8 @@ def _require_weasyprint():
     description="html -> pdf (CSS-faithful rendering via WeasyPrint)",
     lossy=False,
     options=OPTIONS,
+    priority=25,
+    lossiness="lossless",
 )
 def html_to_pdf(
     input_path: Path,

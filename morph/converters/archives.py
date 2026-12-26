@@ -70,9 +70,25 @@ def _require_rarfile():
 
 # ── extract ───────────────────────────────────────────────────────────────
 
+def _validate_member_path(dst_dir: Path, member_name: str) -> None:
+    """Reject archive members that attempt path traversal (zip-slip)."""
+    root = dst_dir.resolve()
+    target = (root / member_name).resolve()
+    try:
+        target.relative_to(root)
+    except ValueError:
+        raise RuntimeError(f"Blocked unsafe archive path traversal entry: {member_name!r}")
+
+
 def _extract(input_path: Path, dst_dir: Path, fmt: str) -> None:
     if fmt == "zip":
         with zipfile.ZipFile(input_path) as zf:
+            for info in zf.infolist():
+                _validate_member_path(dst_dir, info.filename)
+                # Block symlink entries stored in Unix-created zips
+                is_symlink = ((info.external_attr >> 16) & 0o170000) == 0o120000
+                if is_symlink:
+                    raise RuntimeError(f"Blocked symlink entry in archive: {info.filename!r}")
             zf.extractall(dst_dir)
     elif fmt in _TAR_MODES:
         mode = f"r:{_TAR_MODES[fmt]}" if _TAR_MODES[fmt] else "r:"
@@ -81,10 +97,14 @@ def _extract(input_path: Path, dst_dir: Path, fmt: str) -> None:
     elif fmt == "7z":
         py7zr = _require_py7zr()
         with py7zr.SevenZipFile(input_path, mode="r") as sz:
+            for name in sz.getnames():
+                _validate_member_path(dst_dir, name)
             sz.extractall(path=dst_dir)
     elif fmt == "rar":
         rarfile = _require_rarfile()
         with rarfile.RarFile(input_path) as rf:
+            for info in rf.infolist():
+                _validate_member_path(dst_dir, info.filename)
             rf.extractall(path=dst_dir)
     else:
         raise ValueError(f"Unsupported source archive format: {fmt!r}")

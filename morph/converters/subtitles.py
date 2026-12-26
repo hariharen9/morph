@@ -26,6 +26,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 
+from ..context import record_warning
 from ..registry import ConversionResult, OptionSpec, register
 
 # pysubs2 format id -> file extension
@@ -95,6 +96,7 @@ def _sub_convert(
         for enc in ("utf-8", "latin-1", "cp1252"):
             try:
                 subs = pysubs2.load(str(input_path), encoding=enc, fps=fps)
+                record_warning(f"Decoded subtitle using fallback encoding '{enc}'.")
                 break
             except (UnicodeDecodeError, LookupError):
                 continue

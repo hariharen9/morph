@@ -41,9 +41,12 @@ def _extract_text(input_path: Path, output_path: Path, *, lang: Optional[str] = 
     
     return ConversionResult(output=output_path)
 
-# Register from all valid image inputs to txt
+# Register from all valid image inputs to txt with explicit intent="ocr"
+# so it coexists cleanly with qrcode.py's intent="qr" decoder.
 for _src in IMAGE_FORMATS:
     register(
         _src, "txt", backend="tesseract", requires_binary="tesseract", family="ocr",
-        description=f"{_src} → txt (OCR)", lossy=True, options=_OCR_OPTIONS
+        description=f"{_src} → txt (OCR via Tesseract)", lossy=True, options=_OCR_OPTIONS,
+        intent="ocr", priority=20, lossiness="structural_loss",
+        caveats=("extracts visible text via OCR; accuracy depends on image clarity",),
     )(_extract_text)

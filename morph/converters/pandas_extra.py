@@ -6,7 +6,9 @@ from __future__ import annotations
 from pathlib import Path
 import pandas as pd
 from sqlalchemy import create_engine, inspect
+from sqlalchemy.engine import URL
 
+from ..context import record_warning
 from ..registry import ConversionResult, register, OptionSpec
 
 def _read_csv(path: Path) -> pd.DataFrame:
@@ -97,16 +99,23 @@ _SQLITE_IN_OPTIONS = [
 
 @register("sqlite", "csv", backend="native", family="data", description="sqlite → csv", options=_SQLITE_IN_OPTIONS)
 def sqlite_to_csv(input_path: Path, output_path: Path, *, table: str | None = None, **options) -> ConversionResult:
-    engine = create_engine(f"sqlite:///{input_path.absolute()}")
-    
-    if not table:
-        inspector = inspect(engine)
-        tables = inspector.get_table_names()
-        if not tables:
-            raise ValueError(f"No tables found in {input_path}")
-        table = tables[0]
-        
-    df = pd.read_sql_table(table, engine)
+    url = URL.create("sqlite", database=str(input_path.resolve()))
+    engine = create_engine(url)
+    try:
+        if not table:
+            inspector = inspect(engine)
+            tables = inspector.get_table_names()
+            if not tables:
+                raise ValueError(f"No tables found in {input_path}")
+            table = tables[0]
+            if len(tables) > 1:
+                record_warning(
+                    f"SQLite DB has {len(tables)} tables ({', '.join(tables[:5])}); "
+                    f"exported first table '{table}' (use --table to pick another)."
+                )
+        df = pd.read_sql_table(table, engine)
+    finally:
+        engine.dispose()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(output_path, index=False)
     return ConversionResult(output=output_path, rows=len(df))
@@ -120,8 +129,12 @@ def csv_to_sqlite(input_path: Path, output_path: Path, *, table: str | None = No
     df = _read_csv(input_path)
     if not table:
         table = input_path.stem
-    
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    engine = create_engine(f"sqlite:///{output_path.absolute()}")
-    df.to_sql(table, engine, index=False, if_exists="replace")
+    url = URL.create("sqlite", database=str(output_path.resolve()))
+    engine = create_engine(url)
+    try:
+        df.to_sql(table, engine, index=False, if_exists="replace")
+    finally:
+        engine.dispose()
     return ConversionResult(output=output_path, rows=len(df))

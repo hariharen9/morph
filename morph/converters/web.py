@@ -16,6 +16,7 @@ from pathlib import Path
 
 import trafilatura
 
+from ..context import record_command, record_warning
 from ..registry import ConversionResult, OptionSpec, register
 
 _ENGINE_OPT = OptionSpec(
@@ -23,6 +24,11 @@ _ENGINE_OPT = OptionSpec(
     "Extraction engine: 'trafilatura' (default, best for articles) or "
     "'markdownify' (better for docs/tables/structured pages).",
     default="trafilatura",
+)
+_JS_OPT = OptionSpec(
+    "js", ("--js",),
+    "Use headless browser (crawl4ai/Playwright) to render JavaScript before extracting.",
+    default=False, action="store_true",
 )
 
 
@@ -81,17 +87,18 @@ def _fetch_dynamic(url: str, output_format: str) -> str:
 
 @register("url", "md", backend="trafilatura", family="web",
           description="url -> md (clean article)",
-          options=[_ENGINE_OPT])
+          options=[_ENGINE_OPT, _JS_OPT])
 def url_to_md(input_path: str | Path, output_path: Path, **options) -> ConversionResult:
     url = str(input_path)
     engine = options.get("engine", "trafilatura")
+    use_js = bool(options.get("js", False))
+    record_command([engine if not use_js else "crawl4ai", url, str(output_path)])
 
     if engine == "markdownify":
-        # Fetch raw HTML then convert with markdownify
-        html = _fetch_dynamic(url, "html_raw") if options.get("js") else _fetch_static(url, "html_raw")
+        html = _fetch_dynamic(url, "html_raw") if use_js else _fetch_static(url, "html_raw")
         content = _markdownify_html(html)
     else:
-        content = _fetch_dynamic(url, "markdown") if options.get("js") else _fetch_static(url, "markdown")
+        content = _fetch_dynamic(url, "markdown") if use_js else _fetch_static(url, "markdown")
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(content, encoding="utf-8")
@@ -99,30 +106,39 @@ def url_to_md(input_path: str | Path, output_path: Path, **options) -> Conversio
 
 
 @register("url", "txt", backend="trafilatura", family="web",
-          description="url -> txt (clean article)")
+          description="url -> txt (clean article)",
+          options=[_JS_OPT])
 def url_to_txt(input_path: str | Path, output_path: Path, **options) -> ConversionResult:
     url = str(input_path)
-    content = _fetch_dynamic(url, "txt") if options.get("js") else _fetch_static(url, "txt")
+    use_js = bool(options.get("js", False))
+    record_command(["crawl4ai" if use_js else "trafilatura", url, str(output_path)])
+    content = _fetch_dynamic(url, "txt") if use_js else _fetch_static(url, "txt")
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(content, encoding="utf-8")
     return ConversionResult(output=output_path)
 
 
 @register("url", "xml", backend="trafilatura", family="web",
-          description="url -> xml (clean article tree)")
+          description="url -> xml (clean article tree)",
+          options=[_JS_OPT])
 def url_to_xml(input_path: str | Path, output_path: Path, **options) -> ConversionResult:
     url = str(input_path)
-    content = _fetch_dynamic(url, "xml") if options.get("js") else _fetch_static(url, "xml")
+    use_js = bool(options.get("js", False))
+    record_command(["crawl4ai" if use_js else "trafilatura", url, str(output_path)])
+    content = _fetch_dynamic(url, "xml") if use_js else _fetch_static(url, "xml")
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(content, encoding="utf-8")
     return ConversionResult(output=output_path)
 
 
 @register("url", "html", backend="trafilatura", family="web",
-          description="url -> html (raw dump)")
+          description="url -> html (raw dump)",
+          options=[_JS_OPT])
 def url_to_html(input_path: str | Path, output_path: Path, **options) -> ConversionResult:
     url = str(input_path)
-    content = _fetch_dynamic(url, "html_raw") if options.get("js") else _fetch_static(url, "html_raw")
+    use_js = bool(options.get("js", False))
+    record_command(["crawl4ai" if use_js else "trafilatura", url, str(output_path)])
+    content = _fetch_dynamic(url, "html_raw") if use_js else _fetch_static(url, "html_raw")
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(content, encoding="utf-8")
     return ConversionResult(output=output_path)
@@ -133,7 +149,8 @@ def url_to_html(input_path: str | Path, output_path: Path, **options) -> Convers
 @register("html", "md", backend="markdownify",
           family="document",
           description="html -> md (structure-preserving, markdownify)",
-          options=[_ENGINE_OPT])
+          options=[_ENGINE_OPT],
+          priority=20)
 def html_to_md(input_path: Path, output_path: Path, **options) -> ConversionResult:
     """Convert a local HTML file to Markdown.
 
@@ -145,6 +162,8 @@ def html_to_md(input_path: Path, output_path: Path, **options) -> ConversionResu
 
     if engine == "trafilatura":
         content = trafilatura.extract(html, output_format="markdown") or ""
+        if not content:
+            record_warning("trafilatura extracted empty content; try --engine markdownify.")
     else:
         content = _markdownify_html(html)
 

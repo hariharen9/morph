@@ -15,6 +15,7 @@ from typing import Optional, Union
 import pandas as pd
 from openpyxl import load_workbook
 
+from ..context import record_warning
 from ..registry import ConversionResult, OptionSpec, register
 
 # ─────────────────────────── helpers ────────────────────────────────────────
@@ -90,7 +91,7 @@ def _read_sheet(
         )
 
     if strip_whitespace:
-        for col in df.select_dtypes(include="object").columns:
+        for col in df.select_dtypes(include=["object", "str"]).columns:
             df[col] = df[col].str.strip()
 
     return df
@@ -245,7 +246,9 @@ _QUOTING_MAP = {"minimal": csv.QUOTE_MINIMAL, "all": csv.QUOTE_ALL,
 
 
 @register("xlsx", "csv", backend="native", family="data",
-          description="xlsx → csv", lossy=True, options=OPTIONS)
+          description="xlsx → csv", lossy=True, options=OPTIONS,
+          multi_output=True,
+          caveats=("multi-sheet workbooks write one CSV per visible sheet unless --combine is set",))
 def xlsx_to_csv(input_path: Path, output_path: Path, **options) -> ConversionResult:
     # small flag translations live right next to the flags they belong to
     if options.pop("no_combine_col", False):
@@ -268,5 +271,10 @@ def xlsx_to_csv(input_path: Path, output_path: Path, **options) -> ConversionRes
     options["quoting"] = _QUOTING_MAP.get(str(options.get("quoting", "minimal")).lower(), csv.QUOTE_MINIMAL)
 
     results = _convert_workbook(input_path=input_path, output_path=output_path, **options)
-    r = results[0]
-    return ConversionResult(output=r["output"], rows=r["rows"])
+    all_outputs = [r["output"] for r in results]
+    total_rows = sum(r["rows"] for r in results)
+    if len(results) > 1:
+        names = ", ".join(p.name for p in all_outputs[:5])
+        more = f" (+{len(all_outputs) - 5} more)" if len(all_outputs) > 5 else ""
+        record_warning(f"Workbook had {len(results)} sheets; wrote: {names}{more}")
+    return ConversionResult(output=all_outputs[0], outputs=all_outputs, rows=total_rows)

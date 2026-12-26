@@ -27,6 +27,7 @@ import tempfile
 from pathlib import Path
 
 from .. import deps
+from ..context import record_command
 from ..registry import ConversionResult, register
 
 # ── soffice target format tokens ──────────────────────────────────────────
@@ -75,7 +76,8 @@ def _soffice_convert(
             "--outdir", tmpdir,
             str(input_path),
         ]
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        record_command(cmd)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
         if result.returncode != 0:
             raise RuntimeError(
                 f"soffice conversion failed:\n{result.stderr.strip() or result.stdout.strip()}"

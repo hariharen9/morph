@@ -18,10 +18,12 @@ All routes respect --page N (1-indexed) to extract a single page.
 
 from __future__ import annotations
 
+import statistics
 import zipfile
 from pathlib import Path
 from typing import Optional
 
+from ..context import record_warning
 from ..registry import ConversionResult, OptionSpec, register
 
 # ── shared options ─────────────────────────────────────────────────────────
@@ -55,8 +57,7 @@ def _require_fitz():
     except ImportError:
         raise RuntimeError(
             "pymupdf is required for PDF text/image extraction.\n"
-            "Install it with: pip install pymupdf\n"
-            "Or: pip install morphconv[pdf]"
+            "Install it with: pip install pymupdf"
         )
 
 
@@ -67,8 +68,7 @@ def _require_pdfplumber():
     except ImportError:
         raise RuntimeError(
             "pdfplumber is required for PDF table extraction.\n"
-            "Install it with: pip install pdfplumber\n"
-            "Or: pip install morphconv[pdf]"
+            "Install it with: pip install pdfplumber"
         )
 
 
@@ -79,8 +79,7 @@ def _require_pdf2docx():
     except ImportError:
         raise RuntimeError(
             "pdf2docx is required for layout-preserving PDF → DOCX conversion.\n"
-            "Install it with: pip install pdf2docx\n"
-            "Or: pip install morphconv[pdf]"
+            "Install it with: pip install pdf2docx"
         )
 
 
@@ -239,7 +238,7 @@ def _pdf_to_md(
     doc = _open_fitz(input_path, password)
     pages = _page_range(doc, page)
 
-    # Collect all font sizes to build heading thresholds
+    # Collect font sizes weighted by text length so median accurately reflects body size
     all_sizes: list[float] = []
     for i in pages:
         blocks = doc[i].get_text("dict", flags=fitz.TEXT_PRESERVE_WHITESPACE)["blocks"]
@@ -248,16 +247,16 @@ def _pdf_to_md(
                 continue
             for line in block.get("lines", []):
                 for span in line.get("spans", []):
+                    txt = span.get("text", "").strip()
                     sz = span.get("size", 0)
-                    if sz > 0:
-                        all_sizes.append(sz)
+                    if txt and sz > 0:
+                        all_sizes.extend([round(sz, 1)] * min(len(txt), 40))
 
-    all_sizes_sorted = sorted(set(all_sizes), reverse=True)
-    # Only treat a size as a heading if it's clearly larger than body text
-    body_size = all_sizes_sorted[-1] if all_sizes_sorted else 12
-    h1_threshold = all_sizes_sorted[0] if len(all_sizes_sorted) > 0 else 999
-    h2_threshold = all_sizes_sorted[1] if len(all_sizes_sorted) > 1 else 999
-    h3_threshold = all_sizes_sorted[2] if len(all_sizes_sorted) > 2 else 999
+    body_size = statistics.median(all_sizes) if all_sizes else 12.0
+    heading_sizes = sorted({s for s in all_sizes if s > body_size * 1.12}, reverse=True)
+    h1_threshold = heading_sizes[0] if len(heading_sizes) > 0 else 999.0
+    h2_threshold = heading_sizes[1] if len(heading_sizes) > 1 else 999.0
+    h3_threshold = heading_sizes[2] if len(heading_sizes) > 2 else 999.0
 
     md_lines: list[str] = []
     for page_idx, i in enumerate(pages):
@@ -325,12 +324,17 @@ def _pdf_to_docx(
         kwargs["end"] = page
 
     cv = Converter(str(input_path), password=password or "")
+    page_count: Optional[int] = None
     try:
         cv.convert(str(output_path), **kwargs)
+        try:
+            page_count = 1 if page is not None else len(cv.fitz_doc)
+        except Exception:
+            page_count = None
     finally:
         cv.close()
 
-    return ConversionResult(output=output_path)
+    return ConversionResult(output=output_path, pages=page_count)
 
 
 # ── pdf → csv ─────────────────────────────────────────────────────────────
@@ -475,15 +479,19 @@ def _pdf_to_image(
         output_path.write_bytes(pix_list[0][1])
         final_path = output_path
     else:
-        # Multiple pages → zip so the user gets one output file
+        # Multiple pages → zip so the user gets one archive
         zip_path = output_path.with_suffix(".zip")
         ext = "jpg" if fmt == "jpeg" else fmt
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
             for page_num, img_bytes in pix_list:
                 zf.writestr(f"page_{page_num:03d}.{ext}", img_bytes)
         final_path = zip_path
+        record_warning(
+            f"Multi-page PDF ({len(pix_list)} pages) saved as ZIP archive: {zip_path.name} "
+            f"(use -p N to export a single page as .{ext})."
+        )
 
-    return ConversionResult(output=final_path, pages=len(pix_list))
+    return ConversionResult(output=final_path, outputs=[final_path], pages=len(pix_list))
 
 
 def _pdf_to_png(input_path: Path, output_path: Path, **opts) -> ConversionResult:

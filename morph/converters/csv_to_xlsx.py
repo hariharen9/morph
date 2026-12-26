@@ -10,6 +10,7 @@ private engine module — what you see here is what runs.
 from __future__ import annotations
 
 import csv
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, cast
@@ -22,6 +23,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.table import Table, TableStyleInfo
 
+from ..context import record_warning
 from ..registry import ConversionResult, OptionSpec, register
 
 # ─────────────────────────── helpers ────────────────────────────────────────
@@ -46,14 +48,21 @@ def _detect_delimiter(path: Path, encoding: str) -> str:
         return ","
 
 
-def _infer_types(df: pd.DataFrame, date_input_fmt: Optional[str] = None) -> pd.DataFrame:
+def _infer_types(
+    df: pd.DataFrame,
+    date_input_fmt: Optional[str] = None,
+    bool_ints: bool = False,
+) -> pd.DataFrame:
     """Coerce every column to the tightest appropriate type:
-    bool -> bool, numeric -> float/int, datetime -> datetime, else str."""
+    bool -> bool (0/1 only when bool_ints=True), numeric -> float/int,
+    datetime -> datetime, else str."""
     bool_map: dict[str, bool] = {
         "true": True, "false": False,
         "yes": True,  "no": False,
-        "1": True,    "0": False,
     }
+    if bool_ints:
+        bool_map["1"] = True
+        bool_map["0"] = False
 
     for col in df.columns:
         series: pd.Series = cast(pd.Series, df[col])
@@ -92,11 +101,27 @@ def _px_width(text: str) -> float:
     return max(len(str(text)) + 2, 10)
 
 
+def _safe_table_name(sheet_title: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_]", "_", sheet_title).strip("_")
+    if not cleaned:
+        cleaned = "Sheet"
+    if not (cleaned[0].isalpha() or cleaned[0] == "_"):
+        cleaned = f"T_{cleaned}"
+    return f"Table_{cleaned}"
+
+
 def _apply_table_style(ws, n_rows: int, n_cols: int, table_style: str = "TableStyleMedium9") -> None:
-    if n_rows < 1:
+    if n_rows < 1 or n_cols < 1:
         return
     ref = f"A1:{get_column_letter(n_cols)}{n_rows + 1}"
-    tbl = Table(displayName=f"Table_{ws.title.replace(' ', '_')}", ref=ref)
+    existing = {t.name for t in getattr(ws, "tables", {}).values()} if hasattr(ws, "tables") else set()
+    base = _safe_table_name(ws.title)
+    name = base
+    idx = 1
+    while name in existing:
+        name = f"{base}_{idx}"
+        idx += 1
+    tbl = Table(displayName=name, ref=ref)
     style = TableStyleInfo(name=table_style, showFirstColumn=False, showLastColumn=False,
                             showRowStripes=True, showColumnStripes=False)
     tbl.tableStyleInfo = style
@@ -150,7 +175,8 @@ def _apply_number_formats(ws, df: pd.DataFrame) -> None:
 def _write_workbook(
     input_path: Path, output_path: Path, *,
     sheet_name: str = "Sheet1", delimiter: Optional[str] = None, encoding: Optional[str] = None,
-    header: bool = True, infer_types: bool = True, date_input_fmt: Optional[str] = None,
+    header: bool = True, infer_types: bool = True, bool_ints: bool = False,
+    date_input_fmt: Optional[str] = None,
     freeze_header: bool = True, freeze_cols: int = 0, add_table: bool = True,
     table_style: str = "TableStyleMedium9", row_banding: bool = True, band_color: str = "EEF2FF",
     header_bg: str = "1F3864", header_fg: str = "FFFFFF", autofit: bool = True,
@@ -179,7 +205,7 @@ def _write_workbook(
     df = pd.read_csv(**read_kwargs)
 
     if infer_types:
-        df = _infer_types(df, date_input_fmt=date_input_fmt)
+        df = _infer_types(df, date_input_fmt=date_input_fmt, bool_ints=bool_ints)
 
     n_rows, n_cols = df.shape
 
@@ -265,6 +291,7 @@ OPTIONS = [
     OptionSpec("date_input_fmt", ("--date-fmt-in",), "strftime format of dates in the CSV."),
     OptionSpec("sheet_name", ("-s", "--sheet"), "Sheet name in the output workbook.", default="Sheet1"),
     OptionSpec("infer_types", ("--no-infer",), "Disable smart type inference.", default=True, action="store_false"),
+    OptionSpec("bool_ints", ("--bool-ints",), "Treat columns containing only 0/1 as Excel booleans.", default=False, action="store_true"),
     OptionSpec("freeze_header", ("--no-freeze",), "Disable frozen header row.", default=True, action="store_false"),
     OptionSpec("freeze_cols", ("--freeze-cols",), "Left-most columns to freeze.", default=0, type=int),
     OptionSpec("add_table", ("--no-table",), "Disable Excel Table / auto-filter.", default=True, action="store_false"),

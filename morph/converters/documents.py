@@ -12,11 +12,13 @@ text, so "pdf" only ever appears as a destination here.
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from pathlib import Path
 from typing import Optional
 
+from ..context import record_command, record_warning
 from ..registry import ConversionResult, OptionSpec, register
 
 # format id -> (pandoc reader name or None if input unsupported, pandoc writer name, default extension)
@@ -72,8 +74,9 @@ def _run_pandoc(input_path: Path, output_path: Path, *, src_fmt: str, dst_fmt: s
         cmd += ["--pdf-engine", engine]
     if extra_args:
         cmd += extra_args
+    record_command(cmd)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
 
 
 def _preprocess_svgs(input_path: Path, tmpdir: Path, src: str) -> Path:
@@ -151,7 +154,7 @@ def _preprocess_svgs(input_path: Path, tmpdir: Path, src: str) -> Path:
         else:
             # Convert image inclusion to a standard hyperlink to avoid LaTeX error
             modified = True
-            # prefix is like '![alt]('
+            record_warning(f"SVG image could not be rasterized; converted to link: {img_src}")
             link_prefix = prefix.lstrip("!")
             return f"{link_prefix}{img_src}{suffix}"
 
@@ -168,6 +171,7 @@ def _preprocess_svgs(input_path: Path, tmpdir: Path, src: str) -> Path:
             return f"{prefix}{pdf_url}{suffix}"
         else:
             modified = True
+            record_warning(f"SVG <img> could not be rasterized; converted to link: {img_src}")
             return f'<a href="{img_src}">[SVG Image]</a>'
 
     html_pattern = re.compile(r'(<img\s+[^>]*src=["\'])([^"\']+\.svg(?:[?#][^"\']*)?)(["\'])', re.IGNORECASE)
@@ -213,9 +217,14 @@ def _pandoc_convert(input_path: Path, output_path: Path, *, src: str, dst: str,
             result = _run_pandoc(preprocessed_input, output_path, src_fmt=src_fmt, dst_fmt=dst_fmt,
                                   dst=dst, engine=engine, extra_args=extra_args)
             if result.returncode == 0:
+                if errors:
+                    record_warning(f"PDF engine fallback succeeded with '{engine}' after prior failure(s).")
                 return ConversionResult(output=output_path, pages=_count_pdf_pages(output_path),
                                          extra={"pdf_engine": engine})
-            errors.append(f"  {engine}: {result.stderr.strip().splitlines()[-1] if result.stderr.strip() else 'failed'}")
+            stderr_text = result.stderr.decode("utf-8", errors="replace") if isinstance(result.stderr, bytes) else (result.stderr or "")
+            last_line = stderr_text.strip().splitlines()[-1] if stderr_text.strip() else "failed"
+            errors.append(f"  {engine}: {last_line}")
+            record_warning(f"PDF engine '{engine}' failed: {last_line}")
 
     raise RuntimeError(
         f"All available PDF engines failed ({', '.join(candidates)}):\n" + "\n".join(errors)
@@ -224,8 +233,16 @@ def _pandoc_convert(input_path: Path, output_path: Path, *, src: str, dst: str,
 
 def _count_pdf_pages(pdf_path: Path) -> Optional[int]:
     try:
+        import fitz
+        with fitz.open(str(pdf_path)) as doc:
+            if len(doc) > 0:
+                return len(doc)
+    except Exception:
+        pass
+    try:
         raw = pdf_path.read_bytes()
-        return raw.count(b"/Type/Page") or raw.count(b"/Type /Page") or None
+        matches = re.findall(rb"/Type\s*/Page(?!s)\b", raw)
+        return len(matches) or None
     except Exception:
         return None
 
@@ -250,6 +267,9 @@ for _src, _src_info in FORMATS.items():
     for _dst, _dst_info in FORMATS.items():
         if _dst == _src:
             continue
+        caveats = ()
+        if _src == "txt":
+            caveats = ("plain text is parsed via pandoc's markdown reader",)
         register(
             _src, _dst,
             backend="pandoc",
@@ -258,4 +278,6 @@ for _src, _src_info in FORMATS.items():
             description=f"{_src} → {_dst} (pandoc)",
             lossy=(_dst in ("txt", "pdf")),  # plain text and pdf drop structure/aren't re-editable
             options=_PDF_OPTIONS if _dst == "pdf" else [],
+            lossiness="structural_loss" if _dst == "txt" else ("visual_loss" if _dst == "pdf" else "lossless"),
+            caveats=caveats,
         )(_make_converter(_src, _dst))

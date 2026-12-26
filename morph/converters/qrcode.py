@@ -158,9 +158,13 @@ for _dst in ("png", "jpg"):
         description=f"txt -> {_dst} (QR code generation)",
         lossy=False,
         options=_GEN_OPTIONS,
+        intent="qr",
+        priority=10,
+        lossiness="lossless",
+        caveats=("encodes text content into a QR code image",),
     )(_txt_to_qr)
 
-# Raster images → txt  (decode QR / barcode)
+# Raster images → txt  (decode QR / barcode — coexists with OCR via intent="qr")
 _DECODABLE = ["png", "jpg", "jpeg", "webp", "bmp", "tiff", "gif"]
 for _src in _DECODABLE:
     register(
@@ -169,4 +173,8 @@ for _src in _DECODABLE:
         family="image",
         description=f"{_src} -> txt (QR/barcode decode)",
         lossy=True,
+        intent="qr",
+        priority=10,
+        lossiness="structural_loss",
+        caveats=("decodes QR/barcodes only; use --intent ocr for text recognition",),
     )(_img_to_decoded)

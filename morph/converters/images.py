@@ -11,12 +11,13 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 
-from PIL import Image
+from PIL import Image, ImageOps
 import pillow_heif
 import pillow_avif
 
 pillow_heif.register_heif_opener()
 
+from ..context import record_warning
 from ..registry import ConversionResult, OptionSpec, register
 
 # format id -> Pillow format name
@@ -57,10 +58,10 @@ def _parse_resize(spec: str, size: tuple[int, int]) -> tuple[int, int]:
 def _image_convert(input_path: Path, output_path: Path, *, dst_pil: str,
                     quality: Optional[int] = None, resize: Optional[str] = None,
                     **_options) -> ConversionResult:
-    img = Image.open(input_path)
+    img = ImageOps.exif_transpose(Image.open(input_path))
 
     if resize:
-        img = img.resize(_parse_resize(resize, img.size))
+        img = img.resize(_parse_resize(resize, img.size), Image.Resampling.LANCZOS)
 
     if dst_pil in _NO_ALPHA_FORMATS and img.mode in ("RGBA", "P", "LA"):
         background = Image.new("RGB", img.size, (255, 255, 255))
@@ -98,6 +99,14 @@ _OPTIONS_BY_DST = {
     ],
     "webp": [
         OptionSpec("quality", ("--quality",), "Output quality 1-100 (WEBP). Default: 80.", type=int, default=80),
+        OptionSpec("resize", ("--resize",), "Resize before saving: '800x600', '800x' (keep ratio), or '50%'."),
+    ],
+    "avif": [
+        OptionSpec("quality", ("--quality",), "Output quality 1-100 (AVIF). Default: 75.", type=int),
+        OptionSpec("resize", ("--resize",), "Resize before saving: '800x600', '800x' (keep ratio), or '50%'."),
+    ],
+    "heic": [
+        OptionSpec("quality", ("--quality",), "Output quality 1-100 (HEIC). Default: 80.", type=int),
         OptionSpec("resize", ("--resize",), "Resize before saving: '800x600', '800x' (keep ratio), or '50%'."),
     ],
 }
@@ -144,34 +153,40 @@ def _require_img2pdf():
         )
 
 
-def _img_to_pdf(input_path: Path, output_path: Path, **_options) -> ConversionResult:
-    """Embed image bytes directly into PDF without transcoding."""
+def _img_to_pdf(input_path: Path, output_path: Path, *, resize: Optional[str] = None, **_options) -> ConversionResult:
+    """Embed image bytes directly into PDF without transcoding (resizes cleanly if requested)."""
     img2pdf = _require_img2pdf()
+    import tempfile
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Check for alpha channel — img2pdf requires opaque images
-    with Image.open(input_path) as img:
-        has_alpha = img.mode in ("RGBA", "LA", "P") and "transparency" in img.info or img.mode in ("RGBA", "LA")
+    with Image.open(input_path) as raw_img:
+        img = ImageOps.exif_transpose(raw_img)
+        has_alpha = (img.mode in ("RGBA", "LA")) or (img.mode == "P" and "transparency" in img.info)
+        needs_temp = has_alpha or bool(resize) or img.mode not in ("RGB", "L", "1", "CMYK")
 
-    if has_alpha:
-        # Flatten alpha onto white background, save to temp PNG, then embed
-        import tempfile
-        with Image.open(input_path) as img:
-            background = Image.new("RGB", img.size, (255, 255, 255))
-            if img.mode in ("RGBA", "LA"):
-                background.paste(img, mask=img.split()[-1])
-            else:
-                background.paste(img.convert("RGBA"), mask=img.convert("RGBA").split()[-1])
+        if needs_temp:
+            if resize:
+                img = img.resize(_parse_resize(resize, img.size), Image.Resampling.LANCZOS)
+                record_warning(f"Resized image to {img.size[0]}x{img.size[1]} before embedding into PDF.")
+            if has_alpha:
+                rgba = img.convert("RGBA")
+                background = Image.new("RGB", rgba.size, (255, 255, 255))
+                background.paste(rgba, mask=rgba.split()[-1])
+                img = background
+                record_warning("Flattened alpha channel onto white background for PDF embedding.")
+            elif img.mode not in ("RGB", "L", "1", "CMYK"):
+                img = img.convert("RGB")
+
             with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
                 tmp_path = Path(tmp.name)
-                background.save(tmp_path, format="PNG")
-        try:
-            pdf_bytes = img2pdf.convert(str(tmp_path))
-        finally:
-            tmp_path.unlink(missing_ok=True)
-    else:
-        pdf_bytes = img2pdf.convert(str(input_path))
+                img.save(tmp_path, format="PNG")
+            try:
+                pdf_bytes = img2pdf.convert(str(tmp_path))
+            finally:
+                tmp_path.unlink(missing_ok=True)
+        else:
+            pdf_bytes = img2pdf.convert(str(input_path))
 
     output_path.write_bytes(pdf_bytes)
     return ConversionResult(output=output_path)
@@ -186,5 +201,8 @@ for _src in _IMG2PDF_SRCS:
         backend="img2pdf",
         family="image",
         description=f"{_src} -> pdf (lossless, img2pdf)",
-        lossy=False,  # img2pdf embeds original bytes — truly lossless
+        lossy=False,
+        priority=25,
+        lossiness="lossless",
+        options=_DEFAULT_OPTIONS,
     )(_img_to_pdf)

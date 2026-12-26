@@ -49,9 +49,9 @@ OUTPUT_FORMATS = ["jpg", "png", "tiff", "webp"]
 
 OPTIONS = [
     OptionSpec(
-        "use_camera_wb", ("--camera-wb",),
-        "Use camera white balance (default: True).",
-        default=True, action="store_true",
+        "use_camera_wb", ("--no-camera-wb",),
+        "Disable camera white balance (default: enabled).",
+        default=True, action="store_false",
     ),
     OptionSpec(
         "half_size", ("--half-size",),
@@ -94,6 +94,8 @@ def _raw_convert(
     output_bps: int = 8,
     **_options,
 ) -> ConversionResult:
+    if output_bps not in (8, 16):
+        raise ValueError(f"--bps must be 8 or 16 (got {output_bps}).")
     rawpy = _require_rawpy()
     from PIL import Image
 

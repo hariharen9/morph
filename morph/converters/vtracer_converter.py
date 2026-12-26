@@ -41,33 +41,45 @@ def _image_to_svg(
     path_precision: int = 2,
     **_options,
 ) -> ConversionResult:
+    import json
     import subprocess
     import sys
+    from ..context import record_command
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    
-    code = f"""
-import vtracer
-vtracer.convert_image_to_svg_py(
-    {repr(str(input_path))},
-    {repr(str(output_path))},
-    {repr(colormode)},
-    {repr(hierarchical)},
-    {repr(mode)},
-    {filter_speckle},
-    {color_precision},
-    {layer_difference},
-    {corner_threshold},
-    {length_threshold},
-    {max_iterations},
-    {splice_threshold},
-    {path_precision}
-)
-"""
-    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    payload = {
+        "input_path": str(input_path),
+        "output_path": str(output_path),
+        "colormode": colormode,
+        "hierarchical": hierarchical,
+        "mode": mode,
+        "filter_speckle": filter_speckle,
+        "color_precision": color_precision,
+        "layer_difference": layer_difference,
+        "corner_threshold": corner_threshold,
+        "length_threshold": length_threshold,
+        "max_iterations": max_iterations,
+        "splice_threshold": splice_threshold,
+        "path_precision": path_precision,
+    }
+    runner = (
+        "import json, sys, vtracer\n"
+        "p = json.load(sys.stdin)\n"
+        "vtracer.convert_image_to_svg_py("
+        "p['input_path'], p['output_path'], p['colormode'], p['hierarchical'], "
+        "p['mode'], p['filter_speckle'], p['color_precision'], p['layer_difference'], "
+        "p['corner_threshold'], p['length_threshold'], p['max_iterations'], "
+        "p['splice_threshold'], p['path_precision'])\n"
+    )
+    record_command(["vtracer", str(input_path), str(output_path), f"--mode={mode}", f"--colormode={colormode}"])
+    result = subprocess.run(
+        [sys.executable, "-c", runner],
+        input=json.dumps(payload),
+        capture_output=True, text=True, timeout=180,
+    )
     if result.returncode != 0:
         raise RuntimeError(f"vtracer tracing failed:\n{result.stderr.strip()}")
-        
+
     return ConversionResult(output=output_path)
 
 
@@ -81,4 +93,7 @@ for src in ("png", "jpg", "jpeg", "webp", "bmp", "tiff", "gif"):
         description=f"{src} → svg (vectorize via vtracer)",
         lossy=True,
         options=OPTIONS,
+        intent="vectorize",
+        lossiness="visual_loss",
+        caveats=("raster-to-vector tracing approximates shapes/colors",),
     )(_image_to_svg)

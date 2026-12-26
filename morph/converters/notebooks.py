@@ -26,10 +26,12 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Optional
 
+from ..context import record_command, record_warning
 from ..registry import ConversionResult, OptionSpec, register
 
 # nbconvert --to token -> (morph dst format, output file extension, lossy)
@@ -94,8 +96,9 @@ def _nbconvert(
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory() as tmpdir:
+        base_cmd = ["jupyter", "nbconvert"] if shutil.which("jupyter") else [sys.executable, "-m", "nbconvert"]
         cmd = [
-            "jupyter", "nbconvert",
+            *base_cmd,
             "--to", nbconvert_to,
             "--output-dir", tmpdir,
         ]
@@ -109,8 +112,11 @@ def _nbconvert(
             cmd += ["--template", template]
 
         cmd.append(str(input_path))
+        record_command(cmd)
+        if not shutil.which("jupyter"):
+            record_warning("Using 'python -m nbconvert' fallback (jupyter binary not on PATH).")
 
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=max(timeout + 60, 180))
         if result.returncode != 0:
             raise RuntimeError(
                 f"nbconvert failed:\n{result.stderr.strip() or result.stdout.strip()}"
@@ -162,4 +168,6 @@ for _nbfmt, (_morph_dst, _ext, _lossy) in _EXPORTERS.items():
         description=f"ipynb -> {_morph_dst} (nbconvert, with cell outputs)",
         lossy=_lossy,
         options=_OPTIONS,
+        priority=25,
+        lossiness="structural_loss" if _lossy else "lossless",
     )(_make_converter(_nbfmt, _ext))
