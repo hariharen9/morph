@@ -1,116 +1,109 @@
 """
-gui.py — CustomTkinter GUI for morph: Universal File Converter
-Brutalist minimalist. Deep black. Electric green. Zero compromise.
+gui.py — CustomTkinter desktop interface for morph, powered by morph.engine.
 
-Launch:
-    python -m morph.gui
+Features:
+  • Convert panel: file or URL, route/backend switcher (e.g. OCR vs QR,
+    WeasyPrint vs Pandoc), lossiness badge, caveats, live command/details
+    transparency toggle, inline option validation, SHA-256 verify, Cancel.
+  • Batch panel: powered by morph.batch (collision detection, dep checks,
+    atomic writes, history logging, error summary, Cancel).
+  • Pack panel: bundle files/folders into zip / 7z / tar.* with strip-top-level.
+  • History panel: shows all CLI/TUI/GUI/Batch runs with safe Undo.
+  • Formats panel: searchable family & route explorer.
+  • Deps & Doctor panel: version/path/health probes + safe argv installer (NO shell=True).
 """
+
 from __future__ import annotations
 
-import threading
 import queue
+import tarfile
+import threading
+import zipfile
 from pathlib import Path
 from typing import Optional
 
 import customtkinter as ctk
-from tkinter import filedialog, messagebox
+from tkinter import filedialog
 
-from . import converters  # noqa: F401  — registers all converters at import time
+from . import batch as batch_mod
+from . import converters  # noqa: F401
+from . import deps as dep_mod
+from . import engine
+from . import history as hist_mod
+from . import ui_helpers as uih
+from .registry import ConverterSpec, detect_format, registry
 
 # ── Palette ───────────────────────────────────────────────────────────────────
 BG      = "#0A0A0A"
 SURFACE = "#111111"
 CARD    = "#161616"
 BORDER  = "#252525"
-ACCENT  = "#00FF94"    # electric green
-ACCENT2 = "#7C3AED"   # violet
+ACCENT  = "#00FF94"
+ACCENT2 = "#7C3AED"
 RED     = "#FF3B3B"
 YELLOW  = "#FFD60A"
 TEXT    = "#F0F0F0"
-MUTED   = "#444444"
-MUTED2  = "#777777"
-MONO    = "Courier New"
-SANS    = "Segoe UI"
+MUTED   = "#666666"
+MUTED2  = "#999999"
+SANS, MONO = uih.ui_fonts()
 
 FAMILY_ICONS = {
     "document": "📄", "audio": "🎵", "video": "🎬",
-    "image": "🖼",   "data": "📊",   "archive": "📦",
-    "font": "🔤",    "ebook": "📖",  "web": "🌐",  "other": "⚙",
+    "image": "🖼", "data": "📊", "archive": "📦",
+    "font": "🔤", "ebook": "📖", "web": "🌐",
+    "ocr": "🔍", "subtitle": "💬", "3d_model": "🧊",
 }
 FAMILY_COLORS = {
-    "document": "#4FC3F7", "audio": "#81C784",  "video": "#CE93D8",
-    "image":    "#FFD54F", "data":  "#64B5F6",  "archive": "#FF8A65",
-    "font":     "#4DB6AC", "ebook": "#A5D6A7",  "web": "#80DEEA", "other": "#90A4AE",
+    "document": "#4FC3F7", "audio": "#81C784", "video": "#CE93D8",
+    "image": "#FFD54F", "data": "#64B5F6", "archive": "#FF8A65",
+    "font": "#4DB6AC", "ebook": "#A5D6A7", "web": "#80DEEA",
+    "ocr": "#F48FB1", "subtitle": "#FFE082", "3d_model": "#90CAF9",
 }
 
-
-# ── Utility ───────────────────────────────────────────────────────────────────
-
-def fmt_size(n: int) -> str:
-    if not n:
-        return "—"
-    for u in ("B", "KB", "MB", "GB"):
-        if n < 1024:
-            return f"{n:.1f} {u}" if u != "B" else f"{n} B"
-        n /= 1024
-    return f"{n:.1f} TB"
-
-def fmt_elapsed(s: float) -> str:
-    return f"{s * 1000:.0f} ms" if s < 1 else f"{s:.1f}s"
-
-def fmt_ago(ts: str) -> str:
-    from datetime import datetime
-    try:
-        dt = datetime.fromisoformat(ts)
-        d = (datetime.now() - dt).total_seconds()
-        if d < 60:    return f"{int(d)}s ago"
-        if d < 3600:  return f"{int(d // 60)}m ago"
-        if d < 86400: return f"{int(d // 3600)}h ago"
-        return dt.strftime("%b %d")
-    except Exception:
-        return ts[:10]
-
-
-# ── Widget factory helpers ────────────────────────────────────────────────────
 
 def divider(parent) -> ctk.CTkFrame:
     return ctk.CTkFrame(parent, height=1, fg_color=BORDER, corner_radius=0)
 
+
 def badge(parent, text: str, color: str = ACCENT) -> ctk.CTkFrame:
-    f = ctk.CTkFrame(parent, fg_color=color, corner_radius=2, height=18)
-    ctk.CTkLabel(f, text=text.upper(), font=(SANS, 10, "bold"), text_color=BG).pack(padx=7, pady=1)
+    f = ctk.CTkFrame(parent, fg_color=color, corner_radius=3, height=18)
+    ctk.CTkLabel(f, text=text.upper(), font=(SANS, 9, "bold"), text_color=BG).pack(padx=7, pady=1)
     return f
 
-def sec_title(parent, text: str) -> ctk.CTkFrame:
-    f = ctk.CTkFrame(parent, fg_color="transparent")
-    ctk.CTkLabel(f, text=text.upper(), font=(SANS, 11, "bold"), text_color=MUTED).pack(side="left")
-    return f
 
-def accent_btn(parent, label: str, command, icon: str = "", disabled: bool = False) -> ctk.CTkButton:
-    text = f"{icon} {label}".strip()
-    btn = ctk.CTkButton(
-        parent, text=text, command=command,
+def sec_title(parent, text: str) -> ctk.CTkLabel:
+    return ctk.CTkLabel(parent, text=text.upper(), font=(SANS, 11, "bold"), text_color=MUTED2, anchor="w")
+
+
+def accent_btn(parent, label: str, command, icon: str = "") -> ctk.CTkButton:
+    return ctk.CTkButton(
+        parent, text=f"{icon} {label}".strip(), command=command,
         font=(SANS, 13, "bold"), fg_color=ACCENT, text_color=BG,
-        hover_color="#00D27A", corner_radius=3, height=40
+        hover_color="#00D27A", corner_radius=4, height=38,
     )
-    if disabled:
-        btn.configure(state="disabled")
-    return btn
+
 
 def ghost_btn(parent, label: str, command, icon: str = "") -> ctk.CTkButton:
-    text = f"{icon} {label}".strip()
     return ctk.CTkButton(
-        parent, text=text, command=command,
+        parent, text=f"{icon} {label}".strip(), command=command,
         font=(SANS, 12), fg_color="transparent", text_color=MUTED2,
-        border_width=1, border_color=BORDER, hover_color=SURFACE, corner_radius=3, height=36
+        border_width=1, border_color=BORDER, hover_color=SURFACE, corner_radius=4, height=34,
     )
+
 
 def icon_btn(parent, text: str, command, color: str = MUTED2) -> ctk.CTkButton:
     return ctk.CTkButton(
         parent, text=text, command=command,
         font=(SANS, 14), fg_color="transparent", text_color=color,
-        hover_color=SURFACE, width=30, height=30, corner_radius=4
+        hover_color=SURFACE, width=32, height=32, corner_radius=4,
     )
+
+
+def _append_log(textbox: ctk.CTkTextbox, line: str) -> None:
+    textbox.configure(state="normal")
+    textbox.insert("end", line + "\n")
+    textbox.see("end")
+    textbox.configure(state="disabled")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -121,95 +114,107 @@ class ConvertPanel(ctk.CTkScrollableFrame):
     def __init__(self, parent, notify_cb):
         super().__init__(parent, fg_color="transparent")
         self.notify = notify_cb
-        self.input_path: Optional[str] = None
+        self.input_ref: Optional[str] = None
         self.output_path: Optional[str] = None
         self.converting = False
         self._selected_fmt: Optional[str] = None
-        self._queue = queue.Queue()
+        self._route_choices: list[list[ConverterSpec]] = []
+        self._current_plan: Optional[engine.ConversionPlan] = None
+        self._cancel_event: Optional[threading.Event] = None
+        self._queue: queue.Queue = queue.Queue()
+        self._fmt_btns: list = []
+        self._dyn_opt_widgets: dict = {}
 
         self._build_ui()
         self._poll_queue()
 
     def _build_ui(self):
-        # Header
         hdr = ctk.CTkFrame(self, fg_color="transparent")
-        hdr.pack(fill="x", pady=(0, 15))
+        hdr.pack(fill="x", pady=(0, 12))
         ctk.CTkLabel(hdr, text="⚡ CONVERT", font=(SANS, 22, "bold"), text_color=TEXT).pack(side="left")
-        badge(hdr, "SINGLE FILE", ACCENT2).pack(side="right")
+        badge(hdr, "ENGINE v2", ACCENT2).pack(side="right")
+        divider(self).pack(fill="x", pady=(0, 16))
 
-        divider(self).pack(fill="x", pady=(0, 20))
+        sec_title(self, "SOURCE FILE OR URL").pack(fill="x", pady=(0, 5))
+        in_row = ctk.CTkFrame(self, fg_color=CARD, border_width=1, border_color=BORDER, corner_radius=6)
+        in_row.pack(fill="x", pady=(0, 16))
+        self._in_entry = ctk.CTkEntry(in_row, placeholder_text="Pick a file or paste https://…", font=(MONO, 12), fg_color="transparent", border_width=0)
+        self._in_entry.pack(side="left", padx=10, pady=8, fill="x", expand=True)
+        self._in_entry.bind("<Return>", lambda _e: self._commit_input_text())
+        ghost_btn(in_row, "Load", self._commit_input_text).pack(side="right", padx=(0, 6))
+        icon_btn(in_row, "📂", self._pick_src, ACCENT).pack(side="right", padx=(0, 4))
 
-        # Input
-        sec_title(self, "INPUT FILE").pack(fill="x", pady=(0, 5))
-        in_card = ctk.CTkFrame(self, fg_color=CARD, border_width=1, border_color=BORDER, corner_radius=6)
-        in_card.pack(fill="x", pady=(0, 20))
-        self._input_lbl = ctk.CTkLabel(in_card, text="No file selected", font=(MONO, 13), text_color=MUTED2)
-        self._input_lbl.pack(side="left", padx=12, pady=12, fill="x", expand=True)
-        icon_btn(in_card, "📂", self._pick_src, ACCENT).pack(side="right", padx=12)
-
-        # Target Format
         sec_title(self, "TARGET FORMAT").pack(fill="x", pady=(0, 5))
-        self._fmt_scroll = ctk.CTkScrollableFrame(self, fg_color=SURFACE, border_width=1, border_color=BORDER, corner_radius=6, height=180)
-        self._fmt_scroll.pack(fill="x", pady=(0, 5))
-        self._route_lbl = ctk.CTkLabel(self, text="", font=(MONO, 12), text_color=MUTED)
-        self._route_lbl.pack(fill="x", pady=(0, 20))
+        self._fmt_scroll = ctk.CTkScrollableFrame(self, fg_color=SURFACE, border_width=1, border_color=BORDER, corner_radius=6, height=160)
+        self._fmt_scroll.pack(fill="x", pady=(0, 8))
 
-        # Output
+        route_card = ctk.CTkFrame(self, fg_color=CARD, border_width=1, border_color=BORDER, corner_radius=6)
+        route_card.pack(fill="x", pady=(0, 14))
+        self._route_lbl = ctk.CTkLabel(route_card, text="Select a source and target format.", font=(MONO, 11), text_color=MUTED2, anchor="w")
+        self._route_lbl.pack(fill="x", padx=12, pady=(8, 4))
+        self._caveat_lbl = ctk.CTkLabel(route_card, text="", font=(SANS, 11), text_color=YELLOW, anchor="w")
+        self._caveat_lbl.pack(fill="x", padx=12, pady=(0, 4))
+        self._route_menu = ctk.CTkOptionMenu(route_card, values=["default"], command=self._on_route_selected, fg_color=SURFACE, button_color=BORDER)
+
         sec_title(self, "OUTPUT FILE").pack(fill="x", pady=(0, 5))
         out_card = ctk.CTkFrame(self, fg_color=CARD, border_width=1, border_color=BORDER, corner_radius=6)
-        out_card.pack(fill="x", pady=(0, 20))
-        self._output_lbl = ctk.CTkLabel(out_card, text="Same directory, auto name", font=(MONO, 13), text_color=MUTED2)
-        self._output_lbl.pack(side="left", padx=12, pady=12, fill="x", expand=True)
-        icon_btn(out_card, "✏", self._pick_dst, MUTED2).pack(side="right", padx=12)
+        out_card.pack(fill="x", pady=(0, 14))
+        self._output_lbl = ctk.CTkLabel(out_card, text="Same directory, auto name", font=(MONO, 12), text_color=MUTED2)
+        self._output_lbl.pack(side="left", padx=12, pady=10, fill="x", expand=True)
+        icon_btn(out_card, "✏", self._pick_dst, MUTED2).pack(side="right", padx=8)
 
-        # Options
         sec_title(self, "OPTIONS").pack(fill="x", pady=(0, 5))
-        self._dyn_opts_f = ctk.CTkScrollableFrame(self, fg_color="transparent", height=120)
-        self._dyn_opts_f.pack(fill="x", pady=(0, 10))
-        self._dyn_opt_widgets = {}
+        self._dyn_opts_f = ctk.CTkScrollableFrame(self, fg_color="transparent", height=110)
+        self._dyn_opts_f.pack(fill="x", pady=(0, 8))
 
-        opt_row = ctk.CTkFrame(self, fg_color="transparent")
-        opt_row.pack(fill="x", pady=(0, 15))
-        self._verify_sw = ctk.CTkSwitch(opt_row, text="Verify SHA-256", font=(SANS, 12), progress_color=ACCENT, text_color=MUTED2)
-        self._verify_sw.pack(side="left", padx=(0, 20))
-        self._dry_sw = ctk.CTkSwitch(opt_row, text="Dry-run", font=(SANS, 12), progress_color=ACCENT2, text_color=MUTED2)
-        self._dry_sw.pack(side="left")
+        sw_row = ctk.CTkFrame(self, fg_color="transparent")
+        sw_row.pack(fill="x", pady=(0, 10))
+        self._verify_sw = ctk.CTkSwitch(sw_row, text="Verify SHA-256", font=(SANS, 12), progress_color=ACCENT, text_color=MUTED2)
+        self._verify_sw.pack(side="left", padx=(0, 18))
+        self._dry_sw = ctk.CTkSwitch(sw_row, text="Dry-run", font=(SANS, 12), progress_color=ACCENT2, text_color=MUTED2)
+        self._dry_sw.pack(side="left", padx=(0, 18))
+        self._cmd_sw = ctk.CTkSwitch(sw_row, text="Show commands", font=(SANS, 12), progress_color=ACCENT, text_color=MUTED2)
+        self._cmd_sw.select()
+        self._cmd_sw.pack(side="left")
 
-        # Status & Progress
-        self._sha_lbl = ctk.CTkLabel(self, text="", font=(MONO, 11), text_color=ACCENT)
-        self._sha_lbl.pack(fill="x", anchor="w")
-        
-        self._prog = ctk.CTkProgressBar(self, progress_color=ACCENT, fg_color=BORDER, height=4)
+        self._prog = ctk.CTkProgressBar(self, progress_color=ACCENT, fg_color=BORDER, height=5)
         self._prog.set(0)
-        
-        self._status = ctk.CTkLabel(self, text="", font=(MONO, 12), text_color=MUTED2)
-        self._status.pack(fill="x", anchor="w", pady=(5, 10))
+        self._status = ctk.CTkLabel(self, text="", font=(MONO, 12), text_color=MUTED2, anchor="w")
+        self._status.pack(fill="x", pady=(4, 4))
+        self._log_box = ctk.CTkTextbox(self, font=(MONO, 11), fg_color=SURFACE, border_width=1, border_color=BORDER, height=110, state="disabled")
+        self._log_box.pack(fill="x", pady=(0, 10))
 
-        # Convert Btn
         btn_row = ctk.CTkFrame(self, fg_color="transparent")
         btn_row.pack(fill="x")
+        self._cancel_btn = ghost_btn(btn_row, "Cancel", self._do_cancel, "⏹")
+        self._cancel_btn.configure(state="disabled")
+        self._cancel_btn.pack(side="left")
         self._convert_btn = accent_btn(btn_row, "CONVERT", self._do_convert, "⚡")
         self._convert_btn.pack(side="right")
-
-        self._fmt_btns = []
 
     def _pick_src(self):
         path = filedialog.askopenfilename(title="Select input file")
         if path:
-            self.input_path = path
-            self._input_lbl.configure(text=Path(path).name, text_color=TEXT)
-            self._refresh_formats()
+            self._in_entry.delete(0, "end")
+            self._in_entry.insert(0, path)
+            self._commit_input_text()
+
+    def _commit_input_text(self):
+        txt = self._in_entry.get().strip()
+        if not txt:
+            return
+        self.input_ref = txt
+        self.output_path = None
+        self._output_lbl.configure(text="Same directory, auto name", text_color=MUTED2)
+        self._refresh_formats()
 
     def _pick_dst(self):
-        if not self.input_path or not self._selected_fmt:
-            self.notify("Select a file and format first", error=True)
+        if not self.input_ref or not self._selected_fmt:
+            self.notify("Select source and format first", error=True)
             return
-        stem = Path(self.input_path).stem
-        path = filedialog.asksaveasfilename(
-            title="Save output as", 
-            initialfile=f"{stem}.{self._selected_fmt}",
-            defaultextension=f".{self._selected_fmt}"
-        )
+        is_url = self.input_ref.lower().startswith(("http://", "https://"))
+        stem = "output" if is_url else Path(self.input_ref).stem
+        path = filedialog.asksaveasfilename(title="Save output as", initialfile=f"{stem}.{self._selected_fmt}", defaultextension=f".{self._selected_fmt}")
         if path:
             self.output_path = path
             self._output_lbl.configure(text=Path(path).name, text_color=TEXT)
@@ -217,342 +222,264 @@ class ConvertPanel(ctk.CTkScrollableFrame):
     def _refresh_formats(self):
         for w in self._fmt_scroll.winfo_children():
             w.destroy()
-        self._route_lbl.configure(text="")
-        self._selected_fmt = None
         self._fmt_btns.clear()
-
-        if not self.input_path:
+        self._selected_fmt = None
+        self._current_plan = None
+        self._route_menu.pack_forget()
+        if not self.input_ref:
             return
-
-        try:
-            from morph.registry import detect_format, registry
-            src = detect_format(Path(self.input_path))
-            targets = registry.reachable_targets(src)
-        except Exception:
-            return
-
-        by_family: dict = {}
+        src = engine.format_of(self.input_ref)
+        targets = registry.reachable_targets(src)
+        by_family: dict[str, list[str]] = {}
         for fmt, path in targets.items():
-            fam = path[-1].family if path else "other"
-            by_family.setdefault(fam, []).append(fmt)
+            by_family.setdefault(path[-1].family, []).append(fmt)
 
         for fam in sorted(by_family):
             col = FAMILY_COLORS.get(fam, MUTED2)
             icon = FAMILY_ICONS.get(fam, "⚙")
-            
-            ctk.CTkLabel(self._fmt_scroll, text=f"{icon}  {fam.upper()}", font=(SANS, 11, "bold"), text_color=col).pack(anchor="w", pady=(10 if self._fmt_scroll.winfo_children() else 0, 5))
-            
-            wrap_f = ctk.CTkFrame(self._fmt_scroll, fg_color="transparent")
-            wrap_f.pack(fill="x")
-            
-            # Simple grid wrapping logic
-            col_idx = 0
-            row_idx = 0
-            for fmt in sorted(by_family[fam]):
+            ctk.CTkLabel(self._fmt_scroll, text=f"{icon}  {fam.upper()}", font=(SANS, 10, "bold"), text_color=col).pack(anchor="w", pady=(6, 3))
+            wrap = ctk.CTkFrame(self._fmt_scroll, fg_color="transparent")
+            wrap.pack(fill="x")
+            for idx, fmt in enumerate(sorted(by_family[fam])):
                 btn = ctk.CTkButton(
-                    wrap_f, text=f".{fmt}", font=(MONO, 12), width=60,
+                    wrap, text=f".{fmt}", font=(MONO, 11), width=62, height=28,
                     fg_color=SURFACE, text_color=TEXT, border_width=1, border_color=BORDER,
-                    hover_color="#0D2B1E", command=lambda f=fmt: self._pick_fmt(f)
+                    hover_color="#0D2B1E", command=lambda f=fmt: self._pick_fmt(f),
                 )
-                btn.grid(row=row_idx, column=col_idx, padx=3, pady=3)
-                btn._fmt = fmt  # attach data
+                btn.grid(row=idx // 9, column=idx % 9, padx=2, pady=2)
+                btn._fmt = fmt
                 self._fmt_btns.append(btn)
-                
-                col_idx += 1
-                if col_idx > 8:
-                    col_idx = 0
-                    row_idx += 1
 
     def _pick_fmt(self, fmt: str):
         self._selected_fmt = fmt
         for btn in self._fmt_btns:
-            if btn._fmt == fmt:
-                btn.configure(border_color=ACCENT, fg_color="#0D2B1E")
+            btn.configure(border_color=ACCENT if btn._fmt == fmt else BORDER, fg_color="#0D2B1E" if btn._fmt == fmt else SURFACE)
+        self._load_plan(fmt)
+
+    def _load_plan(self, dst_fmt: str, *, backend: Optional[str] = None, intent: Optional[str] = None):
+        if not self.input_ref:
+            return
+        is_url = self.input_ref.lower().startswith(("http://", "https://"))
+        out = Path(self.output_path) if self.output_path else (
+            Path(f"output.{dst_fmt}") if is_url else Path(self.input_ref).with_suffix(f".{dst_fmt}")
+        )
+        plan = engine.plan_conversion(self.input_ref, out, dst_fmt=dst_fmt, backend=backend, intent=intent)
+        if plan is None:
+            self._route_lbl.configure(text=f"No route to .{dst_fmt}")
+            return
+        self._current_plan = plan
+        loss = uih.lossiness_label(plan.lossiness)
+        self._route_lbl.configure(text=f"{plan.hop_str}   [{', '.join(plan.backends)}]   ({loss})", text_color=TEXT)
+        caveats = list(plan.caveats)
+        missing = [b for b in plan.required_binaries if not dep_mod.is_installed(b)]
+        if missing:
+            caveats.append(f"Missing tool(s): {', '.join(missing)} (open Deps tab to install)")
+        self._caveat_lbl.configure(text=("⚠ " + " · ".join(caveats)) if caveats else "")
+
+        if backend is None and intent is None:
+            self._route_choices = [plan.path] + plan.alternatives
+            if len(self._route_choices) > 1:
+                labels = [uih.route_label(plan.src_fmt, ch) for ch in self._route_choices]
+                self._route_menu.configure(values=labels)
+                self._route_menu.set(labels[0])
+                self._route_menu.pack(fill="x", padx=12, pady=(0, 8))
             else:
-                btn.configure(border_color=BORDER, fg_color=SURFACE)
-        self._show_route(fmt)
-
-    def _show_route(self, dst_fmt: str):
-        if not self.input_path:
-            return
-        try:
-            from morph.registry import detect_format, registry
-            src = detect_format(Path(self.input_path))
-            path = registry.find_path(src, dst_fmt)
-        except Exception:
-            return
-
-        if path is not None:
-            hops = [src] + [s.dst for s in path]
-            self._route_lbl.configure(text="route: " + " → ".join(f".{h}" for h in hops))
-        else:
-            self._route_lbl.configure(text="")
+                self._route_menu.pack_forget()
 
         for w in self._dyn_opts_f.winfo_children():
             w.destroy()
         self._dyn_opt_widgets.clear()
+        for opt in plan.combined_options:
+            row = ctk.CTkFrame(self._dyn_opts_f, fg_color="transparent")
+            row.pack(fill="x", pady=2)
+            ctk.CTkLabel(row, text=opt.flags[-1], font=(MONO, 11), text_color=MUTED2, width=130, anchor="w").pack(side="left")
+            init = plan.default_options.get(opt.name, opt.default)
+            if opt.action in ("store_true", "store_false"):
+                sw = ctk.CTkSwitch(row, text="", progress_color=ACCENT, width=40)
+                if (bool(init) if opt.action == "store_true" else not bool(init)):
+                    sw.select()
+                sw.pack(side="left")
+                self._dyn_opt_widgets[opt.name] = (sw, "switch", opt)
+            else:
+                en = ctk.CTkEntry(row, placeholder_text=str(init) if init is not None else "", font=(MONO, 11), fg_color=SURFACE, border_color=BORDER, height=26)
+                en.pack(side="left", fill="x", expand=True)
+                self._dyn_opt_widgets[opt.name] = (en, "entry", opt)
+            ctk.CTkLabel(row, text=opt.help, font=(SANS, 10), text_color=MUTED).pack(side="left", padx=(8, 0))
 
-        if path is not None:
-            combined = registry.combined_options(path)
-            if combined:
-                for opt in combined:
-                    row = ctk.CTkFrame(self._dyn_opts_f, fg_color="transparent")
-                    row.pack(fill="x", pady=(0, 5))
-                    flag = opt.flags[-1]
-                    ctk.CTkLabel(row, text=flag, font=(MONO, 12), text_color=MUTED2, width=120, anchor="w").pack(side="left")
-                    if opt.action in ("store_true", "store_false"):
-                        default_on = bool(opt.default) if opt.action == "store_true" else False
-                        sw = ctk.CTkSwitch(row, text="", progress_color=ACCENT, width=40)
-                        if default_on:
-                            sw.select()
-                        sw.pack(side="left")
-                        self._dyn_opt_widgets[opt.name] = (sw, "switch", opt)
-                    else:
-                        ph = str(opt.default) if opt.default is not None else ""
-                        en = ctk.CTkEntry(row, placeholder_text=ph, font=(MONO, 12), fg_color=SURFACE, border_color=BORDER, height=28)
-                        en.pack(side="left", fill="x", expand=True)
-                        self._dyn_opt_widgets[opt.name] = (en, "entry", opt)
-                    ctk.CTkLabel(row, text=opt.help, font=(SANS, 11), text_color=MUTED).pack(side="left", padx=(10, 0))
+    def _on_route_selected(self, label: str):
+        if not self._selected_fmt:
+            return
+        for ch in self._route_choices:
+            if uih.route_label(self._current_plan.src_fmt, ch) == label:
+                self._load_plan(
+                    self._selected_fmt,
+                    backend=ch[0].backend if len(ch) == 1 else None,
+                    intent=ch[0].intent if len(ch) == 1 else None,
+                )
+                break
+
+    def _do_cancel(self):
+        if self._cancel_event:
+            self._cancel_event.set()
+            _append_log(self._log_box, "⏹ Cancelling…")
 
     def _poll_queue(self):
         try:
             while True:
                 msg = self._queue.get_nowait()
-                msg_type = msg.get("type")
-                if msg_type == "status":
+                mt = msg["type"]
+                if mt == "log":
+                    _append_log(self._log_box, msg["text"])
+                elif mt == "status":
                     self._status.configure(text=msg["text"], text_color=msg.get("color", MUTED2))
-                elif msg_type == "sha":
-                    self._sha_lbl.configure(text=f"SHA-256: {msg['text']}")
-                elif msg_type == "done":
+                elif mt == "prog":
+                    self._prog.set(msg["val"])
+                elif mt == "done":
                     self.converting = False
                     self._convert_btn.configure(state="normal")
+                    self._cancel_btn.configure(state="disabled")
                     self._prog.pack_forget()
                     self._status.configure(text=msg["text"], text_color=msg["color"])
-                    if msg.get("ok"):
-                        self.notify(f"Converted → {msg.get('file')}")
+                    self.notify(msg["text"], error=not msg["ok"])
         except queue.Empty:
             pass
         self.after(100, self._poll_queue)
 
     def _do_convert(self):
-        if not self.input_path:
-            self.notify("Select an input file first", error=True)
+        if not self._current_plan or self.converting:
+            self.notify("Select source and format first", error=True)
             return
-        if not self._selected_fmt:
-            self.notify("Select a target format first", error=True)
+
+        dyn_opts: dict = {}
+        for name, (w, wtype, opt) in self._dyn_opt_widgets.items():
+            raw = (w.get() == 1) if wtype == "switch" else w.get()
+            val, err = uih.parse_option_value(opt, raw)
+            if err:
+                self.notify(err, error=True)
+                return
+            dyn_opts[name] = val
+
+        missing = [b for b in self._current_plan.required_binaries if not dep_mod.is_installed(b)]
+        if missing and not self._dry_sw.get():
+            self.notify(f"Missing required tool(s): {', '.join(missing)}. Open Deps tab.", error=True)
             return
-        if self.converting:
-            return
-            
+
         self.converting = True
         self._convert_btn.configure(state="disabled")
-        self._prog.pack(fill="x", pady=(5,0), before=self._status)
-        self._prog.start()
-        self._status.configure(text="Starting…", text_color=MUTED2)
-        self._sha_lbl.configure(text="")
+        self._cancel_btn.configure(state="normal")
+        self._prog.pack(fill="x", pady=(4, 2), before=self._status)
+        self._prog.set(0)
+        self._log_box.configure(state="normal")
+        self._log_box.delete("1.0", "end")
+        self._log_box.configure(state="disabled")
 
-        dyn_opts = {}
-        for name, (w, wtype, opt) in self._dyn_opt_widgets.items():
-            if wtype == "switch":
-                val = w.get() == 1
-                if opt.action == "store_false":
-                    val = not val if val else opt.default
-                dyn_opts[name] = val
+        self._cancel_event = threading.Event()
+        plan = self._current_plan
+        show_cmds = bool(self._cmd_sw.get())
+        verify = bool(self._verify_sw.get())
+        dry = bool(self._dry_sw.get())
+
+        def worker():
+            def on_ev(ev: engine.EngineEvent):
+                if ev.kind == "hop_started":
+                    self._queue.put({"type": "status", "text": ev.message})
+                    self._queue.put({"type": "log", "text": f"▶ {ev.message}"})
+                elif ev.kind == "hop_command" and show_cmds:
+                    self._queue.put({"type": "log", "text": f"  $ {ev.message}"})
+                elif ev.kind == "hop_warning":
+                    self._queue.put({"type": "log", "text": f"  ⚠ {ev.message}"})
+                elif ev.kind == "hop_progress" and ev.progress is not None:
+                    self._queue.put({"type": "prog", "val": ev.progress})
+
+            report = engine.execute_plan(
+                plan, dyn_opts,
+                on_event=on_ev,
+                cancel_event=self._cancel_event,
+                verify=verify,
+                dry_run=dry,
+                record_history=not dry,
+                mode="gui",
+            )
+            if report.dry_run:
+                self._queue.put({"type": "done", "ok": True, "text": f"[DRY RUN] {plan.hop_str}", "color": ACCENT})
+            elif report.success:
+                names = ", ".join(p.name for p in report.outputs)
+                sha_note = f"  sha256:{report.sha256[:10]}" if report.sha256 else ""
+                self._queue.put({"type": "done", "ok": True, "text": f"✓ {names} ({uih.fmt_size(report.output_size)}){sha_note}", "color": ACCENT})
             else:
-                raw = w.get().strip()
-                if not raw:
-                    dyn_opts[name] = opt.default
-                else:
-                    try:
-                        if opt.type is int:
-                            dyn_opts[name] = int(raw)
-                        elif opt.type is float:
-                            dyn_opts[name] = float(raw)
-                        else:
-                            dyn_opts[name] = raw
-                    except ValueError:
-                        dyn_opts[name] = opt.default
+                self._queue.put({"type": "log", "text": f"✗ {report.error}"})
+                self._queue.put({"type": "done", "ok": False, "text": (report.error or "Failed").splitlines()[0][:80], "color": RED})
 
-        verify_opt = self._verify_sw.get()
-        dry_opt = self._dry_sw.get()
-
-        def run():
-            import tempfile
-            import hashlib
-            try:
-                from morph.registry import detect_format, registry
-                src_path = Path(self.input_path)
-                src_fmt = detect_format(src_path)
-                dst_fmt = self._selected_fmt
-                path = registry.find_path(src_fmt, dst_fmt)
-
-                if path is None:
-                    self._queue.put({"type": "done", "ok": False, "text": f"No path: .{src_fmt} → .{dst_fmt}", "color": RED})
-                    return
-
-                out_path = (Path(self.output_path) if self.output_path
-                            else src_path.parent / f"{src_path.stem}.{dst_fmt}")
-
-                if dry_opt:
-                    hops = " → ".join([src_fmt] + [s.dst for s in path])
-                    self._queue.put({"type": "done", "ok": True, "text": f"[DRY RUN]  {hops}", "color": ACCENT, "file": out_path.name})
-                    return
-
-                current = src_path
-                with tempfile.TemporaryDirectory() as tmp:
-                    for i, spec in enumerate(path):
-                        is_last = i == len(path) - 1
-                        hop_out = (out_path if is_last else Path(tmp) / f"hop{i}.{spec.dst}")
-                        hop_opts = {o.name: dyn_opts.get(o.name, o.default) for o in spec.options}
-                        
-                        self._queue.put({
-                            "type": "status", 
-                            "text": f"Step {i+1}/{len(path)}: {spec.src} → {spec.dst}  [{spec.backend}]"
-                        })
-                        
-                        result = spec.func(current, hop_out, **hop_opts)
-                        current = result.output
-
-                if verify_opt and out_path.exists():
-                    h = hashlib.sha256()
-                    with open(out_path, "rb") as f:
-                        for chunk in iter(lambda: f.read(65536), b""):
-                            h.update(chunk)
-                    self._queue.put({"type": "sha", "text": h.hexdigest()})
-
-                sz = out_path.stat().st_size if out_path.exists() else 0
-                self._queue.put({"type": "done", "ok": True, "text": f"✓  {out_path.name}   ({fmt_size(sz)})", "color": ACCENT, "file": out_path.name})
-            except Exception as exc:
-                self._queue.put({"type": "done", "ok": False, "text": str(exc), "color": RED})
-
-        threading.Thread(target=run, daemon=True).start()
+        threading.Thread(target=worker, daemon=True).start()
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# BATCH PANEL
+# BATCH PANEL (powered by morph.batch)
 # ══════════════════════════════════════════════════════════════════════════════
 
 class BatchPanel(ctk.CTkScrollableFrame):
     def __init__(self, parent, notify_cb):
         super().__init__(parent, fg_color="transparent")
         self.notify = notify_cb
-        self._files: list = []
+        self._files: list[Path] = []
         self._running = False
-        self._queue = queue.Queue()
-
+        self._cancel_event: Optional[threading.Event] = None
+        self._queue: queue.Queue = queue.Queue()
         self._build_ui()
         self._poll_queue()
 
     def _build_ui(self):
-        # Header
         hdr = ctk.CTkFrame(self, fg_color="transparent")
-        hdr.pack(fill="x", pady=(0, 15))
+        hdr.pack(fill="x", pady=(0, 12))
         ctk.CTkLabel(hdr, text="📦 BATCH", font=(SANS, 22, "bold"), text_color=TEXT).pack(side="left")
         badge(hdr, "PARALLEL", ACCENT).pack(side="right")
+        divider(self).pack(fill="x", pady=(0, 16))
 
-        divider(self).pack(fill="x", pady=(0, 20))
+        fh = ctk.CTkFrame(self, fg_color="transparent")
+        fh.pack(fill="x", pady=(0, 5))
+        sec_title(fh, "FILES").pack(side="left")
+        icon_btn(fh, "➕", self._pick_files, ACCENT).pack(side="right")
+        self._file_scroll = ctk.CTkScrollableFrame(self, fg_color=SURFACE, border_width=1, border_color=BORDER, corner_radius=6, height=160)
+        self._file_scroll.pack(fill="x", pady=(0, 14))
 
-        # Files
-        files_hdr = ctk.CTkFrame(self, fg_color="transparent")
-        files_hdr.pack(fill="x", pady=(0, 5))
-        sec_title(files_hdr, "FILES").pack(side="left")
-        icon_btn(files_hdr, "➕", self._pick_files, ACCENT).pack(side="right")
-        
-        self._file_scroll = ctk.CTkScrollableFrame(self, fg_color=SURFACE, border_width=1, border_color=BORDER, corner_radius=6, height=180)
-        self._file_scroll.pack(fill="x", pady=(0, 20))
-
-        # Target Format
         sec_title(self, "TARGET FORMAT").pack(fill="x", pady=(0, 5))
-        self._fmt_tf = ctk.CTkEntry(self, placeholder_text="e.g. mp3, pdf, webp", font=(MONO, 13), fg_color=SURFACE, border_color=BORDER)
-        self._fmt_tf.pack(fill="x", pady=(0, 20))
-        self._fmt_tf.bind("<KeyRelease>", self._on_fmt_changed)
-        
-        self._dyn_opts_f = ctk.CTkScrollableFrame(self, fg_color="transparent", height=100)
-        self._dyn_opts_f.pack(fill="x", pady=(0, 10))
-        self._dyn_opt_widgets = {}
+        self._fmt_tf = ctk.CTkEntry(self, placeholder_text="e.g. mp3, pdf, webp", font=(MONO, 12), fg_color=SURFACE, border_color=BORDER)
+        self._fmt_tf.pack(fill="x", pady=(0, 12))
 
-        # Workers
         sec_title(self, "WORKERS").pack(fill="x", pady=(0, 5))
-        w_f = ctk.CTkFrame(self, fg_color="transparent")
-        w_f.pack(fill="x", pady=(0, 20))
-        self._workers_sl = ctk.CTkSlider(w_f, from_=1, to=16, number_of_steps=15, progress_color=ACCENT, button_color=ACCENT)
+        wf = ctk.CTkFrame(self, fg_color="transparent")
+        wf.pack(fill="x", pady=(0, 12))
+        self._workers_sl = ctk.CTkSlider(wf, from_=1, to=16, number_of_steps=15, progress_color=ACCENT, button_color=ACCENT)
         self._workers_sl.set(4)
         self._workers_sl.pack(side="left", expand=True, fill="x", padx=(0, 10))
-        self._workers_lbl = ctk.CTkLabel(w_f, text="4", font=(MONO, 12), text_color=TEXT)
+        self._workers_lbl = ctk.CTkLabel(wf, text="4", font=(MONO, 12), text_color=TEXT)
         self._workers_lbl.pack(side="right")
         self._workers_sl.configure(command=lambda v: self._workers_lbl.configure(text=str(int(v))))
 
-        # Options
         opt_row = ctk.CTkFrame(self, fg_color="transparent")
-        opt_row.pack(fill="x", pady=(0, 15))
+        opt_row.pack(fill="x", pady=(0, 10))
         self._skip_sw = ctk.CTkSwitch(opt_row, text="Skip existing", font=(SANS, 12), progress_color=ACCENT, text_color=MUTED2)
         self._skip_sw.select()
-        self._skip_sw.pack(side="left", padx=(0, 20))
-        self._dry_sw = ctk.CTkSwitch(opt_row, text="Dry-run", font=(SANS, 12), progress_color=ACCENT2, text_color=MUTED2)
-        self._dry_sw.pack(side="left")
+        self._skip_sw.pack(side="left", padx=(0, 18))
+        self._verify_sw = ctk.CTkSwitch(opt_row, text="Verify SHA-256", font=(SANS, 12), progress_color=ACCENT2, text_color=MUTED2)
+        self._verify_sw.pack(side="left")
 
-        # Progress
-        self._prog = ctk.CTkProgressBar(self, progress_color=ACCENT, fg_color=BORDER, height=4)
+        self._prog = ctk.CTkProgressBar(self, progress_color=ACCENT, fg_color=BORDER, height=5)
         self._prog.set(0)
+        self._log_tf = ctk.CTkTextbox(self, font=(MONO, 11), fg_color=SURFACE, border_width=1, border_color=BORDER, height=150, state="disabled")
+        self._log_tf.pack(fill="x", pady=(6, 12))
 
-        # Log
-        sec_title(self, "LOG").pack(fill="x", pady=(5, 5))
-        self._log_tf = ctk.CTkTextbox(self, font=(MONO, 11), fg_color=SURFACE, border_width=1, border_color=BORDER, height=140, state="disabled")
-        self._log_tf.pack(fill="x", pady=(0, 15))
-
-        # Actions
-        btn_row = ctk.CTkFrame(self, fg_color="transparent")
-        btn_row.pack(fill="x")
-        self._clear_btn = ghost_btn(btn_row, "Clear", self._do_clear, "🗑")
-        self._clear_btn.pack(side="left")
-        self._start_btn = accent_btn(btn_row, "START BATCH", self._do_start, "▶")
+        actions = ctk.CTkFrame(self, fg_color="transparent")
+        actions.pack(fill="x")
+        ghost_btn(actions, "Clear", self._do_clear, "🗑").pack(side="left")
+        self._cancel_btn = ghost_btn(actions, "Cancel", self._do_cancel, "⏹")
+        self._cancel_btn.configure(state="disabled")
+        self._cancel_btn.pack(side="left", padx=8)
+        self._start_btn = accent_btn(actions, "START BATCH", self._do_start, "▶")
         self._start_btn.pack(side="right")
 
-    def _on_fmt_changed(self, event=None):
-        target = self._fmt_tf.get().strip().lower().lstrip(".")
-        if not target or not self._files:
-            for w in self._dyn_opts_f.winfo_children(): w.destroy()
-            self._dyn_opt_widgets.clear()
-            return
-            
-        from morph.registry import detect_format, registry
-        path = None
-        for p in self._files:
-            try:
-                src_fmt = detect_format(p)
-                if src_fmt == target: continue
-                path = registry.find_path(src_fmt, target)
-                if path: break
-            except Exception:
-                pass
-                
-        for w in self._dyn_opts_f.winfo_children(): w.destroy()
-        self._dyn_opt_widgets.clear()
-        
-        if path:
-            combined = registry.combined_options(path)
-            if combined:
-                for opt in combined:
-                    row = ctk.CTkFrame(self._dyn_opts_f, fg_color="transparent")
-                    row.pack(fill="x", pady=(0, 5))
-                    flag = opt.flags[-1]
-                    ctk.CTkLabel(row, text=flag, font=(MONO, 12), text_color=MUTED2, width=120, anchor="w").pack(side="left")
-                    if opt.action in ("store_true", "store_false"):
-                        default_on = bool(opt.default) if opt.action == "store_true" else False
-                        sw = ctk.CTkSwitch(row, text="", progress_color=ACCENT, width=40)
-                        if default_on: sw.select()
-                        sw.pack(side="left")
-                        self._dyn_opt_widgets[opt.name] = (sw, "switch", opt)
-                    else:
-                        ph = str(opt.default) if opt.default is not None else ""
-                        en = ctk.CTkEntry(row, placeholder_text=ph, font=(MONO, 12), fg_color=SURFACE, border_color=BORDER, height=28)
-                        en.pack(side="left", fill="x", expand=True)
-                        self._dyn_opt_widgets[opt.name] = (en, "entry", opt)
-                    ctk.CTkLabel(row, text=opt.help, font=(SANS, 11), text_color=MUTED).pack(side="left", padx=(10, 0))
-
     def _pick_files(self):
-        files = filedialog.askopenfilenames(title="Select files for batch")
-        for f in files:
+        for f in filedialog.askopenfilenames(title="Select files for batch"):
             p = Path(f)
             if p not in self._files:
                 self._files.append(p)
@@ -561,16 +488,12 @@ class BatchPanel(ctk.CTkScrollableFrame):
     def _refresh_list(self):
         for w in self._file_scroll.winfo_children():
             w.destroy()
-        
         for p in self._files:
-            f = ctk.CTkFrame(self._file_scroll, fg_color=CARD, corner_radius=3)
-            f.pack(fill="x", pady=2)
-            ext = (p.suffix.lstrip(".").upper() or "?")
-            ctk.CTkLabel(f, text=ext, font=(MONO, 10), text_color=MUTED, width=35).pack(side="left", padx=5)
-            ctk.CTkLabel(f, text=p.name, font=(MONO, 12), text_color=TEXT).pack(side="left", padx=5, expand=True, anchor="w")
-            ctk.CTkLabel(f, text=fmt_size(p.stat().st_size) if p.exists() else "", font=(MONO, 10), text_color=MUTED).pack(side="right", padx=5)
-            
-        self._on_fmt_changed()
+            row = ctk.CTkFrame(self._file_scroll, fg_color=CARD, corner_radius=3)
+            row.pack(fill="x", pady=2)
+            ctk.CTkLabel(row, text=detect_format(p).upper(), font=(MONO, 10), text_color=MUTED2, width=48).pack(side="left", padx=6)
+            ctk.CTkLabel(row, text=p.name, font=(MONO, 11), text_color=TEXT).pack(side="left", padx=4, expand=True, anchor="w")
+            ctk.CTkLabel(row, text=uih.fmt_size(p.stat().st_size) if p.exists() else "", font=(MONO, 10), text_color=MUTED).pack(side="right", padx=6)
 
     def _do_clear(self):
         self._files.clear()
@@ -578,22 +501,24 @@ class BatchPanel(ctk.CTkScrollableFrame):
         self._log_tf.configure(state="normal")
         self._log_tf.delete("1.0", "end")
         self._log_tf.configure(state="disabled")
-        self._on_fmt_changed()
+
+    def _do_cancel(self):
+        if self._cancel_event:
+            self._cancel_event.set()
+            _append_log(self._log_tf, "⏹ Cancelling remaining jobs…")
 
     def _poll_queue(self):
         try:
             while True:
                 msg = self._queue.get_nowait()
-                msg_type = msg.get("type")
-                if msg_type == "log":
-                    self._log_tf.configure(state="normal")
-                    self._log_tf.insert("1.0", msg["text"] + "\n")
-                    self._log_tf.configure(state="disabled")
-                elif msg_type == "prog":
+                if msg["type"] == "log":
+                    _append_log(self._log_tf, msg["text"])
+                elif msg["type"] == "prog":
                     self._prog.set(msg["val"])
-                elif msg_type == "done":
+                elif msg["type"] == "done":
                     self._running = False
                     self._start_btn.configure(state="normal")
+                    self._cancel_btn.configure(state="disabled")
                     self._prog.pack_forget()
                     self.notify(msg["text"], error=not msg["ok"])
         except queue.Empty:
@@ -601,108 +526,138 @@ class BatchPanel(ctk.CTkScrollableFrame):
         self.after(100, self._poll_queue)
 
     def _do_start(self):
-        if not self._files:
+        if not self._files or self._running:
             self.notify("Add files first", error=True)
             return
         target = self._fmt_tf.get().strip().lower().lstrip(".")
-        if not target:
-            self.notify("Enter a target format", error=True)
-            return
-        if self._running:
+        if not target or target not in registry.all_formats():
+            self.notify(f"Unknown target format: {target!r}", error=True)
             return
 
         self._running = True
         self._start_btn.configure(state="disabled")
-        self._prog.pack(fill="x", pady=(0, 10), before=self._log_tf)
+        self._cancel_btn.configure(state="normal")
+        self._prog.pack(fill="x", pady=(0, 6), before=self._log_tf)
         self._prog.set(0)
-        
-        self._log_tf.configure(state="normal")
-        self._log_tf.delete("1.0", "end")
-        self._log_tf.configure(state="disabled")
+        self._cancel_event = threading.Event()
+        skip = bool(self._skip_sw.get())
+        verify = bool(self._verify_sw.get())
+        workers = int(self._workers_sl.get())
+        files = list(self._files)
 
-        dyn_opts = {}
-        for name, (w, wtype, opt) in self._dyn_opt_widgets.items():
-            if wtype == "switch":
-                val = w.get() == 1
-                if opt.action == "store_false":
-                    val = not val if val else opt.default
-                dyn_opts[name] = val
-            else:
-                raw = w.get().strip()
-                if not raw:
-                    dyn_opts[name] = opt.default
-                else:
-                    try:
-                        if opt.type is int:
-                            dyn_opts[name] = int(raw)
-                        elif opt.type is float:
-                            dyn_opts[name] = float(raw)
-                        else:
-                            dyn_opts[name] = raw
-                    except ValueError:
-                        dyn_opts[name] = opt.default
-
-        def run():
-            from morph.registry import detect_format, registry
-            from morph.batch import _convert_one, Job
+        def worker():
             from concurrent.futures import ThreadPoolExecutor, as_completed
-            import threading as thr
-
-            workers = int(self._workers_sl.get())
-            skip = self._skip_sw.get()
-            dry = self._dry_sw.get()
-            lock = thr.Lock()
-            jobs: list = []
-
-            for p in self._files:
-                try:
-                    src_fmt = detect_format(p)
-                    if src_fmt == target:
-                        continue
-                    path = registry.find_path(src_fmt, target)
-                    if not path:
-                        self._queue.put({"type": "log", "text": f"✗  {p.name}  — no route from .{src_fmt}"})
-                        continue
-                    out = p.parent / f"{p.stem}.{target}"
-                    if skip and out.exists():
-                        self._queue.put({"type": "log", "text": f"⊘  {p.name}  — skipped"})
-                        continue
-                    jobs.append(Job(
-                        input_path=p, output_path=out,
-                        src_fmt=src_fmt, dst_fmt=target, conv_path=path,
-                        input_size=p.stat().st_size if p.exists() else 0,
-                    ))
-                except Exception as ex:
-                    self._queue.put({"type": "log", "text": f"✗  {p.name}: {ex}"})
-
-            if not jobs:
+            jobs = batch_mod.collect_inputs([str(p) for p in files], target, skip_existing=skip)
+            collisions = batch_mod.detect_collisions(jobs)
+            if collisions:
+                self._queue.put({"type": "log", "text": f"⚠ {len(collisions)} output filename collision(s) detected."})
+            waiting = [j for j in jobs if j.state == batch_mod.JobState.WAITING]
+            if not waiting:
                 self._queue.put({"type": "done", "ok": False, "text": "Nothing to convert"})
                 return
-
-            total = len(jobs)
-            done = [0]
-
-            if dry:
-                for j in jobs:
-                    self._queue.put({"type": "log", "text": f"◎  {j.input_path.name} → {j.output_path.name}"})
-                self._queue.put({"type": "done", "ok": True, "text": "Dry run complete"})
-                return
-
+            lock = threading.Lock()
+            batch_id = hist_mod.generate_batch_id()
+            done = 0
             with ThreadPoolExecutor(max_workers=workers) as ex:
-                futs = {ex.submit(_convert_one, j, dyn_opts, lock): j for j in jobs}
+                futs = {
+                    ex.submit(
+                        batch_mod._convert_one, j, {}, lock,
+                        batch_id=batch_id, verify=verify, mode="gui",
+                        cancel_event=self._cancel_event,
+                    ): j for j in waiting
+                }
                 for fut in as_completed(futs):
-                    j = futs[fut]
-                    done[0] += 1
-                    self._queue.put({"type": "prog", "val": done[0] / total})
-                    if j.state.value == "done":
-                        self._queue.put({"type": "log", "text": f"✓  {j.input_path.name} → {j.output_path.name}  {fmt_size(j.output_size)}"})
+                    j = fut.result()
+                    done += 1
+                    self._queue.put({"type": "prog", "val": done / len(waiting)})
+                    if j.state == batch_mod.JobState.DONE:
+                        self._queue.put({"type": "log", "text": f"✓ {j.input_path.name} → {', '.join(p.name for p in j.outputs)}"})
                     else:
-                        self._queue.put({"type": "log", "text": f"✗  {j.input_path.name}  {j.error}"})
+                        self._queue.put({"type": "log", "text": f"✗ {j.input_path.name}: {j.error}"})
+            ok = sum(1 for j in waiting if j.state == batch_mod.JobState.DONE)
+            self._queue.put({"type": "done", "ok": ok == len(waiting), "text": f"Batch done: {ok}/{len(waiting)} converted"})
 
-            ok = sum(1 for j in jobs if j.state.value == "done")
-            self._queue.put({"type": "done", "ok": ok == total, "text": f"Batch done: {ok}/{total} converted"})
+        threading.Thread(target=worker, daemon=True).start()
 
-        threading.Thread(target=run, daemon=True).start()
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PACK PANEL
+# ══════════════════════════════════════════════════════════════════════════════
+
+class PackPanel(ctk.CTkFrame):
+    def __init__(self, parent, notify_cb):
+        super().__init__(parent, fg_color=BG)
+        self.notify = notify_cb
+        self._files: list[Path] = []
+        self._build_ui()
+
+    def _build_ui(self):
+        hdr = ctk.CTkFrame(self, fg_color="transparent")
+        hdr.pack(fill="x", pady=(0, 12))
+        ctk.CTkLabel(hdr, text="🗜 PACK", font=(SANS, 22, "bold"), text_color=TEXT).pack(side="left")
+        badge(hdr, "ARCHIVES", ACCENT2).pack(side="right")
+        divider(self).pack(fill="x", pady=(0, 14))
+
+        fh = ctk.CTkFrame(self, fg_color="transparent")
+        fh.pack(fill="x", pady=(0, 5))
+        sec_title(fh, "FILES TO PACK").pack(side="left")
+        icon_btn(fh, "➕", self._add_files, ACCENT).pack(side="right")
+        self._list = ctk.CTkScrollableFrame(self, fg_color=SURFACE, border_width=1, border_color=BORDER, height=200)
+        self._list.pack(fill="x", pady=(0, 14))
+
+        self._fmt_menu = ctk.CTkOptionMenu(self, values=["zip", "tar.gz", "tar.bz2", "tar.xz", "tar", "7z"], fg_color=SURFACE, button_color=BORDER)
+        self._fmt_menu.pack(anchor="w", pady=(0, 14))
+
+        row = ctk.CTkFrame(self, fg_color="transparent")
+        row.pack(fill="x")
+        ghost_btn(row, "Clear", self._clear).pack(side="left")
+        accent_btn(row, "CREATE ARCHIVE", self._do_pack, "🗜").pack(side="right")
+
+    def _add_files(self):
+        for f in filedialog.askopenfilenames(title="Select files to pack"):
+            p = Path(f)
+            if p not in self._files:
+                self._files.append(p)
+        self._refresh()
+
+    def _clear(self):
+        self._files.clear()
+        self._refresh()
+
+    def _refresh(self):
+        for w in self._list.winfo_children():
+            w.destroy()
+        for p in self._files:
+            ctk.CTkLabel(self._list, text=f"{p.name}  ({uih.fmt_size(p.stat().st_size) if p.exists() else '—'})", font=(MONO, 11), text_color=TEXT, anchor="w").pack(fill="x", padx=8, pady=2)
+
+    def _do_pack(self):
+        if not self._files:
+            self.notify("Add files first", error=True)
+            return
+        fmt = self._fmt_menu.get()
+        out = filedialog.asksaveasfilename(title="Save archive as", initialfile=f"archive.{fmt}", defaultextension=f".{fmt}")
+        if not out:
+            return
+        out_path = Path(out)
+        try:
+            if fmt == "zip":
+                with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                    for f in self._files:
+                        zf.write(f, f.name)
+            elif fmt in ("tar", "tar.gz", "tar.bz2", "tar.xz"):
+                modes = {"tar": "w:", "tar.gz": "w:gz", "tar.bz2": "w:bz2", "tar.xz": "w:xz"}
+                with tarfile.open(out_path, modes[fmt]) as tf:
+                    for f in self._files:
+                        tf.add(f, arcname=f.name)
+            elif fmt == "7z":
+                import py7zr
+                with py7zr.SevenZipFile(out_path, mode="w") as sz:
+                    for f in self._files:
+                        sz.write(f, f.name)
+            hist_mod.append_entry(hist_mod.make_entry(f"{len(self._files)} files", "files", out_path, fmt, f"pack → {fmt}", "native", True, 0.0, mode="pack", outputs=[out_path]))
+            self.notify(f"Created {out_path.name}")
+        except Exception as exc:
+            self.notify(str(exc), error=True)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -717,21 +672,20 @@ class HistoryPanel(ctk.CTkFrame):
 
     def _build_ui(self):
         hdr = ctk.CTkFrame(self, fg_color="transparent")
-        hdr.pack(fill="x", pady=(0, 15))
+        hdr.pack(fill="x", pady=(0, 12))
         ctk.CTkLabel(hdr, text="📋 HISTORY", font=(SANS, 22, "bold"), text_color=TEXT).pack(side="left")
-        icon_btn(hdr, "🗑", self._clear_all, RED).pack(side="right", padx=5)
-        icon_btn(hdr, "↩", self._undo, YELLOW).pack(side="right", padx=5)
-        icon_btn(hdr, "🔄", self._load, ACCENT).pack(side="right", padx=5)
+        icon_btn(hdr, "🗑", self._clear_all, RED).pack(side="right", padx=4)
+        icon_btn(hdr, "↩", self._undo, YELLOW).pack(side="right", padx=4)
+        icon_btn(hdr, "🔄", self._load, ACCENT).pack(side="right", padx=4)
+        divider(self).pack(fill="x", pady=(0, 12))
 
-        divider(self).pack(fill="x", pady=(0, 15))
-
-        flt_row = ctk.CTkFrame(self, fg_color="transparent")
-        flt_row.pack(fill="x", pady=(0, 15))
-        self._fmt_tf = ctk.CTkEntry(flt_row, placeholder_text="Filter by format…", font=(MONO, 12), fg_color=SURFACE, border_color=BORDER)
-        self._fmt_tf.pack(side="left", expand=True, fill="x", padx=(0, 15))
-        self._failed_cb = ctk.CTkCheckBox(flt_row, text="Failures only", font=(SANS, 12), text_color=MUTED2, fg_color=RED, hover_color="#CC2B2B", command=self._load)
-        self._failed_cb.pack(side="left", padx=(0, 15))
-        ghost_btn(flt_row, "Search", self._load, "🔍").pack(side="left")
+        flt = ctk.CTkFrame(self, fg_color="transparent")
+        flt.pack(fill="x", pady=(0, 12))
+        self._fmt_tf = ctk.CTkEntry(flt, placeholder_text="Filter by format…", font=(MONO, 12), fg_color=SURFACE, border_color=BORDER)
+        self._fmt_tf.pack(side="left", expand=True, fill="x", padx=(0, 12))
+        self._failed_cb = ctk.CTkCheckBox(flt, text="Failures only", font=(SANS, 12), text_color=MUTED2, fg_color=RED, command=self._load)
+        self._failed_cb.pack(side="left", padx=(0, 12))
+        ghost_btn(flt, "Search", self._load, "🔍").pack(side="left")
 
         self._list_scroll = ctk.CTkScrollableFrame(self, fg_color=CARD, border_width=1, border_color=BORDER, corner_radius=6)
         self._list_scroll.pack(fill="both", expand=True)
@@ -740,67 +694,35 @@ class HistoryPanel(ctk.CTkFrame):
         self._load()
 
     def _load(self):
-        from morph.history import read_entries
-        fmt = self._fmt_tf.get().strip() or None
-        entries = read_entries(limit=120, failed_only=self._failed_cb.get() == 1, fmt_filter=fmt)
-
+        entries = hist_mod.read_entries(limit=120, failed_only=self._failed_cb.get() == 1, fmt_filter=self._fmt_tf.get().strip() or None)
         for w in self._list_scroll.winfo_children():
             w.destroy()
-
         if not entries:
             ctk.CTkLabel(self._list_scroll, text="No history entries.", font=(SANS, 13), text_color=MUTED).pack(pady=40)
-        else:
-            for e in reversed(entries):
-                ok = e.success
-                col = ACCENT if ok else RED
-                sym = "✓" if ok else "✗"
-                name = Path(e.src_path).name if e.src_path else "?"
-                if len(name) > 35:
-                    name = name[:32] + "…"
-                
-                f = ctk.CTkFrame(self._list_scroll, fg_color=SURFACE, border_width=1, border_color=BORDER, corner_radius=4)
-                f.pack(fill="x", pady=2)
-                
-                ctk.CTkLabel(f, text=sym, font=(MONO, 14), text_color=col, width=30).pack(side="left")
-                
-                info_f = ctk.CTkFrame(f, fg_color="transparent")
-                info_f.pack(side="left", fill="x", expand=True, padx=5, pady=5)
-                
-                top_r = ctk.CTkFrame(info_f, fg_color="transparent")
-                top_r.pack(fill="x", anchor="w")
-                ctk.CTkLabel(top_r, text=f".{e.src_fmt}", font=(MONO, 12), text_color=TEXT).pack(side="left")
-                ctk.CTkLabel(top_r, text=" → ", font=(SANS, 12), text_color=MUTED).pack(side="left")
-                ctk.CTkLabel(top_r, text=f".{e.dst_fmt}", font=(MONO, 12), text_color=col).pack(side="left")
-                ctk.CTkLabel(top_r, text=f"  {name}", font=(MONO, 11), text_color=MUTED2).pack(side="left")
-                
-                bot_r = ctk.CTkFrame(info_f, fg_color="transparent")
-                bot_r.pack(fill="x", anchor="w")
-                ctk.CTkLabel(bot_r, text=f"{fmt_ago(e.ts)}  ·  {e.backend}  ·  {fmt_elapsed(e.elapsed_s)}", font=(SANS, 10), text_color=MUTED).pack(side="left")
-                
-                badge(f, e.mode, ACCENT2 if e.mode == "batch" else MUTED).pack(side="right", padx=10)
+            return
+        for e in reversed(entries):
+            col = ACCENT if e.success else RED
+            name = Path(e.src_path).name if not e.src_path.startswith(("http://", "https://")) else e.src_path
+            f = ctk.CTkFrame(self._list_scroll, fg_color=SURFACE, border_width=1, border_color=BORDER, corner_radius=4)
+            f.pack(fill="x", pady=2)
+            ctk.CTkLabel(f, text="✓" if e.success else "✗", font=(MONO, 14), text_color=col, width=30).pack(side="left")
+            info = ctk.CTkFrame(f, fg_color="transparent")
+            info.pack(side="left", fill="x", expand=True, padx=5, pady=4)
+            ctk.CTkLabel(info, text=f".{e.src_fmt} → .{e.dst_fmt}   {name[:42]}", font=(MONO, 11), text_color=TEXT, anchor="w").pack(fill="x")
+            warn = f"  ·  ⚠ {len(e.warnings)}" if e.warnings else ""
+            ctk.CTkLabel(info, text=f"{uih.fmt_ago(e.ts)}  ·  {e.backend}  ·  {uih.fmt_elapsed(e.elapsed_s)}{warn}", font=(SANS, 10), text_color=MUTED2, anchor="w").pack(fill="x")
+            badge(f, e.mode, ACCENT2 if e.mode in ("batch", "pack") else MUTED).pack(side="right", padx=10)
 
     def _undo(self):
-        from morph.history import pop_last_operation
-        popped = pop_last_operation()
-        if not popped:
+        deleted, kept, total = uih.delete_undo_targets()
+        if not total:
             self.notify("Nothing to undo", error=True)
             return
-        deleted = 0
-        for e in popped:
-            if e.success and e.dst_path:
-                p = Path(e.dst_path)
-                if p.exists():
-                    try:
-                        p.unlink()
-                        deleted += 1
-                    except Exception:
-                        pass
-        self.notify(f"Undone — {deleted} file(s) deleted, {len(popped)} history entries removed")
+        self.notify(f"Undone: {deleted} deleted, {kept} modified kept ({total} entry/entries removed)")
         self._load()
 
     def _clear_all(self):
-        from morph.history import clear
-        clear()
+        hist_mod.clear()
         self.notify("History cleared")
         self._load()
 
@@ -813,7 +735,7 @@ class FormatsPanel(ctk.CTkFrame):
     def __init__(self, parent, notify_cb):
         super().__init__(parent, fg_color=BG)
         self.notify = notify_cb
-        self._all_cards = []
+        self._all_cards: list = []
         self._build_ui()
 
     def did_mount(self):
@@ -822,79 +744,46 @@ class FormatsPanel(ctk.CTkFrame):
 
     def _build_ui(self):
         hdr = ctk.CTkFrame(self, fg_color="transparent")
-        hdr.pack(fill="x", pady=(0, 15))
+        hdr.pack(fill="x", pady=(0, 12))
         ctk.CTkLabel(hdr, text="🗂 FORMATS", font=(SANS, 22, "bold"), text_color=TEXT).pack(side="left")
-
-        divider(self).pack(fill="x", pady=(0, 15))
-
-        self._search = ctk.CTkEntry(self, placeholder_text="Search families…", font=(MONO, 13), fg_color=SURFACE, border_color=BORDER)
-        self._search.pack(fill="x", pady=(0, 15))
+        divider(self).pack(fill="x", pady=(0, 12))
+        self._search = ctk.CTkEntry(self, placeholder_text="Search families or formats…", font=(MONO, 12), fg_color=SURFACE, border_color=BORDER)
+        self._search.pack(fill="x", pady=(0, 12))
         self._search.bind("<KeyRelease>", self._on_search)
-
         self._body = ctk.CTkScrollableFrame(self, fg_color="transparent")
         self._body.pack(fill="both", expand=True)
 
     def _build_cards(self):
-        from morph.registry import registry
         by_family = registry.formats_by_family()
-        by_edges = registry.edges_by_family()
-        self._all_cards.clear()
-
-        order = ["document", "audio", "video", "image", "data", "archive", "font", "ebook"]
-        families = ([f for f in order if f in by_family] + [f for f in sorted(by_family) if f not in order])
-
-        for fam in families:
+        by_edges = registry.edges_by_family(include_alternates=True)
+        for fam in sorted(by_family):
             fmts = sorted(by_family[fam])
             edges = by_edges.get(fam, [])
             col = FAMILY_COLORS.get(fam, MUTED2)
-            icon = FAMILY_ICONS.get(fam, "⚙")
-
-            src_targets: dict = {}
-            for spec in edges:
-                src_targets.setdefault(spec.src, []).append(spec.dst)
-
             c = ctk.CTkFrame(self._body, fg_color=CARD, border_width=1, border_color=BORDER, corner_radius=6)
-            c.pack(fill="x", pady=(0, 10))
-            
-            hdr_f = ctk.CTkFrame(c, fg_color="transparent")
-            hdr_f.pack(fill="x", padx=14, pady=(14, 5))
-            
-            ctk.CTkLabel(hdr_f, text=icon, font=(SANS, 16)).pack(side="left", padx=(0, 5))
-            ctk.CTkLabel(hdr_f, text=fam.upper(), font=(SANS, 13, "bold"), text_color=col).pack(side="left")
-            ctk.CTkLabel(hdr_f, text=f"{len(fmts)} formats  •  {len(edges)} routes", font=(SANS, 10), text_color=MUTED).pack(side="right")
-            
-            wrap_f = ctk.CTkFrame(c, fg_color="transparent")
-            wrap_f.pack(fill="x", padx=14, pady=(0, 14))
-            
-            col_idx = 0
-            row_idx = 0
-            for fmt in fmts:
-                tgts = sorted(src_targets.get(fmt, []))
-                f_border = col if tgts else BORDER
-                
-                lbl_f = ctk.CTkFrame(wrap_f, fg_color=SURFACE, border_width=1, border_color=f_border, corner_radius=4)
-                lbl_f.grid(row=row_idx, column=col_idx, padx=3, pady=3)
-                lbl = ctk.CTkLabel(lbl_f, text=f".{fmt}", font=(MONO, 12), text_color=TEXT, fg_color="transparent")
-                lbl.pack(padx=10, pady=5)
-                
-                col_idx += 1
-                if col_idx > 8:
-                    col_idx = 0
-                    row_idx += 1
+            c.pack(fill="x", pady=(0, 8))
+            hf = ctk.CTkFrame(c, fg_color="transparent")
+            hf.pack(fill="x", padx=12, pady=(10, 4))
+            ctk.CTkLabel(hf, text=f"{FAMILY_ICONS.get(fam, '⚙')}  {fam.upper()}", font=(SANS, 12, "bold"), text_color=col).pack(side="left")
+            ctk.CTkLabel(hf, text=f"{len(fmts)} formats · {len(edges)} edges", font=(SANS, 10), text_color=MUTED).pack(side="right")
+            wrap = ctk.CTkFrame(c, fg_color="transparent")
+            wrap.pack(fill="x", padx=12, pady=(0, 10))
+            for idx, fmt in enumerate(fmts):
+                lbl = ctk.CTkLabel(wrap, text=f".{fmt}", font=(MONO, 11), text_color=TEXT, fg_color=SURFACE, corner_radius=4, width=64)
+                lbl.grid(row=idx // 9, column=idx % 9, padx=2, pady=2)
+            self._all_cards.append((fam, fmts, c))
 
-            self._all_cards.append((fam, c))
-
-    def _on_search(self, e):
-        q = self._search.get().lower().strip()
-        for fam, ctrl in self._all_cards:
-            if not q or q in fam:
-                ctrl.pack(fill="x", pady=(0, 10))
+    def _on_search(self, _e):
+        q = self._search.get().lower().strip().lstrip(".")
+        for fam, fmts, ctrl in self._all_cards:
+            if not q or q in fam or any(q in f for f in fmts):
+                ctrl.pack(fill="x", pady=(0, 8))
             else:
                 ctrl.pack_forget()
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# DEPS PANEL
+# DEPS & DOCTOR PANEL (safe argv install — NO shell=True)
 # ══════════════════════════════════════════════════════════════════════════════
 
 class DepsPanel(ctk.CTkFrame):
@@ -905,13 +794,12 @@ class DepsPanel(ctk.CTkFrame):
 
     def _build_ui(self):
         hdr = ctk.CTkFrame(self, fg_color="transparent")
-        hdr.pack(fill="x", pady=(0, 15))
-        ctk.CTkLabel(hdr, text="🔧 DEPENDENCIES", font=(SANS, 22, "bold"), text_color=TEXT).pack(side="left")
+        hdr.pack(fill="x", pady=(0, 12))
+        ctk.CTkLabel(hdr, text="🔧 DEPS & DOCTOR", font=(SANS, 22, "bold"), text_color=TEXT).pack(side="left")
         icon_btn(hdr, "🔄", self._load, ACCENT).pack(side="right")
-
-        divider(self).pack(fill="x", pady=(0, 12))
-        ctk.CTkLabel(self, text="External binaries morph relies on.", font=(SANS, 12), text_color=MUTED2).pack(anchor="w", pady=(0, 16))
-
+        divider(self).pack(fill="x", pady=(0, 10))
+        self._summary = ctk.CTkLabel(self, text="", font=(MONO, 11), text_color=MUTED2, anchor="w")
+        self._summary.pack(fill="x", pady=(0, 10))
         self._list_scroll = ctk.CTkScrollableFrame(self, fg_color="transparent")
         self._list_scroll.pack(fill="both", expand=True)
 
@@ -920,76 +808,49 @@ class DepsPanel(ctk.CTkFrame):
             self._load()
 
     def _load(self):
-        from morph.registry import registry
-        from morph import deps as dep_mod
-        
         for w in self._list_scroll.winfo_children():
             w.destroy()
-
+        doc = dep_mod.doctor_report()
+        self._summary.configure(text=f"Python {doc['python']} · {doc['total_formats']} formats · {doc['total_primary_routes']} primary routes · {doc['total_specs']} total edges · {len(doc['registry_issues'])} issues")
         for b in sorted(registry.known_binaries()):
-            status = dep_mod.check(b)
-            ok = status.installed
-            cmd = status.install_cmd or "—"
-            why = getattr(dep_mod, "_WHY", {}).get(b, "")
+            status = dep_mod.check(b, probe_version=True)
+            col = ACCENT if status.installed else RED
+            card = ctk.CTkFrame(self._list_scroll, fg_color=SURFACE, border_width=1, border_color=col if status.installed else BORDER, corner_radius=6)
+            card.pack(fill="x", pady=(0, 8))
+            top = ctk.CTkFrame(card, fg_color="transparent")
+            top.pack(fill="x", padx=12, pady=(10, 2))
+            ctk.CTkLabel(top, text=f"{b}  {'✓ installed' if status.installed else '✗ missing'}", font=(MONO, 12, "bold"), text_color=col if status.installed else TEXT).pack(side="left")
+            if status.version:
+                ctk.CTkLabel(top, text=status.version[:50], font=(MONO, 10), text_color=MUTED2).pack(side="right")
+            if status.why:
+                ctk.CTkLabel(card, text=status.why, font=(SANS, 11), text_color=MUTED2, anchor="w").pack(fill="x", padx=12, pady=(0, 4))
+            if not status.installed and status.install_argv:
+                cf = ctk.CTkFrame(card, fg_color="transparent")
+                cf.pack(fill="x", padx=12, pady=(0, 10))
+                ctk.CTkLabel(cf, text=status.install_cmd or "", font=(MONO, 10), text_color=YELLOW, anchor="w").pack(side="left", fill="x", expand=True)
+                btn = ctk.CTkButton(cf, text="INSTALL", font=(SANS, 10, "bold"), fg_color=ACCENT, text_color=BG, width=72)
+                btn.pack(side="right")
+                btn.configure(command=lambda st=status, bt=btn: self._install_dep(st, bt))
 
-            col = ACCENT if ok else RED
-            
-            f = ctk.CTkFrame(self._list_scroll, fg_color=SURFACE, border_width=1, border_color=col if ok else BORDER, corner_radius=6)
-            f.pack(fill="x", pady=(0, 10))
-            
-            left_f = ctk.CTkFrame(f, fg_color="transparent")
-            left_f.pack(side="left", padx=14, pady=14, fill="y")
-            dot = ctk.CTkFrame(left_f, width=10, height=10, fg_color=col, corner_radius=5)
-            dot.pack(pady=4)
-            
-            right_f = ctk.CTkFrame(f, fg_color="transparent")
-            right_f.pack(side="left", padx=(0, 14), pady=14, fill="both", expand=True)
-            
-            top_r = ctk.CTkFrame(right_f, fg_color="transparent")
-            top_r.pack(fill="x")
-            ctk.CTkLabel(top_r, text=b, font=(MONO, 13, "bold"), text_color=TEXT).pack(side="left")
-            ctk.CTkLabel(top_r, text="✓ installed" if ok else "✗ missing", font=(SANS, 11), text_color=col).pack(side="left", padx=10)
-            
-            if why:
-                ctk.CTkLabel(right_f, text=why, font=(SANS, 11), text_color=MUTED2).pack(anchor="w", pady=(2, 0))
-            if not ok:
-                cmd_f = ctk.CTkFrame(right_f, fg_color="transparent")
-                cmd_f.pack(fill="x", pady=(4, 0))
-                en = ctk.CTkEntry(cmd_f, font=(MONO, 10), fg_color=SURFACE, text_color=YELLOW, border_width=0)
-                en.pack(side="left", fill="x", expand=True)
-                en.insert(0, cmd)
-                en.configure(state="readonly")
-                if status.install_cmd:
-                    btn = ctk.CTkButton(cmd_f, text="INSTALL", font=(SANS, 10, "bold"), fg_color=ACCENT, text_color=BG, width=60, hover_color="#3fb950")
-                    btn.pack(side="right", padx=(10, 0))
-                    btn.configure(command=lambda c=status.install_cmd, bt=btn: self._install_dep(c, bt))
-
-    def _install_dep(self, cmd, btn):
-        btn.configure(state="disabled", text="RUNNING...")
-        
+    def _install_dep(self, status: dep_mod.DependencyStatus, btn: ctk.CTkButton):
+        if not status.install_argv:
+            return
+        btn.configure(state="disabled", text="RUNNING…")
         tl = ctk.CTkToplevel(self)
-        tl.title("Installing Dependency")
-        tl.geometry("600x400")
-        tl.attributes('-topmost', True)
-        
-        log_tf = ctk.CTkTextbox(tl, font=(MONO, 11), fg_color=BG, text_color=TEXT)
+        tl.title(f"Installing {status.binary}")
+        tl.geometry("620x400")
+        log_tf = ctk.CTkTextbox(tl, font=(MONO, 11), fg_color=BG, text_color=TEXT, state="disabled")
         log_tf.pack(fill="both", expand=True, padx=10, pady=10)
-        
-        def run():
-            import subprocess
-            proc = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
-            if proc.stdout is not None:
-                for line in proc.stdout:
-                    self.after(0, lambda l=line: (log_tf.insert("end", l), log_tf.see("end")))
-            proc.wait()
-            
-            def finish():
-                self.notify("Install finished")
-                self._load()
-            self.after(0, finish)
-            
-        import threading
-        threading.Thread(target=run, daemon=True).start()
+
+        def worker():
+            ok = uih.run_install_argv(
+                status.install_argv,
+                status.binary,
+                lambda line: self.after(0, lambda l=line: _append_log(log_tf, l)),
+            )
+            self.after(0, lambda: (self.notify(f"{status.binary} installed" if ok else f"{status.binary} install failed", error=not ok), self._load()))
+
+        threading.Thread(target=worker, daemon=True).start()
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1000,15 +861,14 @@ class App(ctk.CTk):
     def __init__(self):
         super().__init__()
         self.title("morph — Universal File Converter")
-        self.geometry("1120x780")
-        self.minsize(860, 600)
+        self.geometry("1160x800")
+        self.minsize(880, 620)
         ctk.set_appearance_mode("dark")
         self.configure(fg_color=BG)
 
-        # Notify banner (toast)
         self._toast_f = ctk.CTkFrame(self, fg_color=ACCENT, corner_radius=4)
-        self._toast_lbl = ctk.CTkLabel(self._toast_f, text="", font=(SANS, 13), text_color=BG)
-        self._toast_lbl.pack(padx=20, pady=10)
+        self._toast_lbl = ctk.CTkLabel(self._toast_f, text="", font=(SANS, 12, "bold"), text_color=BG)
+        self._toast_lbl.pack(padx=18, pady=8)
         self._toast_timer = None
 
         self._build_sidebar()
@@ -1018,61 +878,50 @@ class App(ctk.CTk):
     def notify(self, msg: str, error: bool = False):
         self._toast_lbl.configure(text=msg, text_color=TEXT if error else BG)
         self._toast_f.configure(fg_color=RED if error else ACCENT)
-        self._toast_f.place(relx=0.5, rely=0.9, anchor="center")
-        
+        self._toast_f.place(relx=0.5, rely=0.92, anchor="center")
         if self._toast_timer is not None:
             self.after_cancel(self._toast_timer)
-        self._toast_timer = self.after(2500, self._toast_f.place_forget)
+        self._toast_timer = self.after(2800, self._toast_f.place_forget)
 
     def _build_sidebar(self):
-        sidebar = ctk.CTkFrame(self, width=178, fg_color=SURFACE, corner_radius=0)
-        sidebar.pack(side="left", fill="y")
-        sidebar.pack_propagate(False)
-
-        logo_f = ctk.CTkFrame(sidebar, fg_color="transparent")
-        logo_f.pack(fill="x", pady=22)
-        ctk.CTkLabel(logo_f, text="🦋", font=("Segoe UI Emoji", 30)).pack()
-        ctk.CTkLabel(logo_f, text="MORPH", font=(SANS, 18, "bold"), text_color=ACCENT).pack()
-        ctk.CTkLabel(logo_f, text="universal converter", font=(SANS, 10), text_color=MUTED).pack()
-
-        divider(sidebar).pack(fill="x", pady=(0, 14))
+        sb = ctk.CTkFrame(self, width=184, fg_color=SURFACE, corner_radius=0)
+        sb.pack(side="left", fill="y")
+        sb.pack_propagate(False)
+        lf = ctk.CTkFrame(sb, fg_color="transparent")
+        lf.pack(fill="x", pady=20)
+        ctk.CTkLabel(lf, text="🦋", font=(SANS, 28)).pack()
+        ctk.CTkLabel(lf, text="MORPH", font=(SANS, 18, "bold"), text_color=ACCENT).pack()
+        ctk.CTkLabel(lf, text="universal converter", font=(SANS, 10), text_color=MUTED2).pack()
+        divider(sb).pack(fill="x", pady=(0, 12))
 
         self._nav_btns = {}
-        nav_defs = [
+        for key, icon, lbl in (
             ("convert", "⚡", "Convert"),
-            ("batch",   "📦", "Batch"),
+            ("batch", "📦", "Batch"),
+            ("pack", "🗜", "Pack"),
             ("history", "📋", "History"),
             ("formats", "🗂", "Formats"),
-            ("deps",    "🔧", "Deps"),
-        ]
-
-        for key, icon, lbl in nav_defs:
+            ("deps", "🔧", "Deps"),
+        ):
             btn = ctk.CTkButton(
-                sidebar, text=f"{icon}   {lbl}", font=(SANS, 13), 
+                sb, text=f"{icon}   {lbl}", font=(SANS, 13),
                 fg_color="transparent", text_color=MUTED2, anchor="w",
-                hover_color="#0D2B1E", corner_radius=4, height=40,
-                command=lambda k=key: self._switch(k)
+                hover_color="#0D2B1E", corner_radius=4, height=38,
+                command=lambda k=key: self._switch(k),
             )
             btn.pack(fill="x", padx=12, pady=2)
             self._nav_btns[key] = btn
 
-        divider(sidebar).pack(side="bottom", fill="x", pady=(0, 60))
-        
-        ft_f = ctk.CTkFrame(sidebar, fg_color="transparent")
-        ft_f.pack(side="bottom", fill="x", pady=(0, 12))
-        ctk.CTkLabel(ft_f, text="v1.0.4", font=(MONO, 9), text_color=MUTED).pack()
-        ctk.CTkLabel(ft_f, text="by Hariharen", font=(SANS, 9), text_color=MUTED).pack()
-
     def _build_content(self):
-        self.content_wrap = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
-        self.content_wrap.pack(side="left", fill="both", expand=True, padx=28, pady=24)
-
+        wrap = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
+        wrap.pack(side="left", fill="both", expand=True, padx=24, pady=20)
         self.panels = {
-            "convert": ConvertPanel(self.content_wrap, self.notify),
-            "batch":   BatchPanel(self.content_wrap, self.notify),
-            "history": HistoryPanel(self.content_wrap, self.notify),
-            "formats": FormatsPanel(self.content_wrap, self.notify),
-            "deps":    DepsPanel(self.content_wrap, self.notify),
+            "convert": ConvertPanel(wrap, self.notify),
+            "batch": BatchPanel(wrap, self.notify),
+            "pack": PackPanel(wrap, self.notify),
+            "history": HistoryPanel(wrap, self.notify),
+            "formats": FormatsPanel(wrap, self.notify),
+            "deps": DepsPanel(wrap, self.notify),
         }
 
     def _switch(self, key: str):
@@ -1081,21 +930,17 @@ class App(ctk.CTk):
                 btn.configure(fg_color="#0D2B1E", text_color=ACCENT, border_width=1, border_color=ACCENT)
             else:
                 btn.configure(fg_color="transparent", text_color=MUTED2, border_width=0)
-        
         for p in self.panels.values():
             p.pack_forget()
-        
         panel = self.panels[key]
         panel.pack(fill="both", expand=True)
-        
         if hasattr(panel, "did_mount"):
             panel.did_mount()
 
 
 def run_gui():
-    """Entry-point: launch the morph GUI."""
-    app = App()
-    app.mainloop()
+    App().mainloop()
+
 
 if __name__ == "__main__":
     run_gui()
