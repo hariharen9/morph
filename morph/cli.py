@@ -81,7 +81,7 @@ def _get_version() -> str:
             return importlib.metadata.version(pkg)
         except importlib.metadata.PackageNotFoundError:
             continue
-    return "1.1.0"
+    return "1.1.1"
 
 
 def _fmt_bytes(n: int) -> str:
@@ -110,7 +110,11 @@ class MorphGroup(TyperGroup):
     subcommand: unrecognized positional tokens are routed to hidden `run`."""
 
     def resolve_command(self, ctx, args):
-        known_commands = set(self.commands.keys()) | {"config", "pack", "doctor", "deps", "undo", "history", "formats", "batch", "gui"}
+        known_commands = set(self.commands.keys()) | {
+            "config", "pack", "doctor", "deps", "undo", "history", "formats",
+            "batch", "gui", "merge", "split", "redact", "strip-meta",
+            "context-menu", "completion",
+        }
         if args and args[0] not in known_commands and not args[0].startswith("-"):
             args = ["run", *args]
         return super().resolve_command(ctx, args)
@@ -1215,6 +1219,187 @@ def doctor_cmd(
         st = "[green]✓[/green]" if cap["ok"] else "[yellow]○[/yellow]"
         ptbl.add_row(cap["name"], st, cap["note"])
     console.print(ptbl)
+
+
+# ── PDF & document utilities ──────────────────────────────────────────────────
+
+@app.command("merge", help="Merge multiple PDF files into one: morph merge a.pdf b.pdf out.pdf")
+def merge_cmd(
+    paths: List[Path] = typer.Argument(..., help="Input PDFs followed by output PDF path."),
+    json_out: bool = typer.Option(False, "--json", help="Emit JSON output."),
+) -> None:
+    from . import doc_tools
+
+    if len(paths) < 3:
+        err_console.print("[error]✗ Provide at least two input PDFs and an output PDF path.[/error]")
+        raise typer.Exit(1)
+    *inputs, output_path = paths
+    t_start = time.perf_counter()
+    try:
+        res = doc_tools.merge_pdfs(inputs, output_path)
+    except Exception as exc:
+        if json_out:
+            _emit_json({"success": False, "error": str(exc)})
+        else:
+            err_console.print(f"[error]✗ Merge failed:[/error] {exc}")
+        raise typer.Exit(1)
+    elapsed = time.perf_counter() - t_start
+    hist.append_entry(hist.make_entry(
+        f"{res['inputs']} PDFs", "pdf", output_path, "pdf",
+        "merge → pdf", "pymupdf", True, elapsed, mode="merge", outputs=[output_path],
+    ))
+    if json_out:
+        _emit_json({"success": True, "output": str(output_path), "inputs": res["inputs"], "pages": res["pages"], "elapsed_s": round(elapsed, 3)})
+    else:
+        console.print(f"[success]✓ Merged {res['inputs']} PDFs ({res['pages']} pages)[/success]  → [accent]{output_path}[/accent]  [muted]({elapsed:.2f}s)[/muted]")
+
+
+@app.command("split", help="Split or extract pages from a PDF: morph split book.pdf --pages 1-5")
+def split_cmd(
+    input_pdf: Path = typer.Argument(..., help="Input PDF file."),
+    pages: Optional[str] = typer.Option(None, "--pages", "-p", help="Page ranges, e.g. '1-3,5,8-10'."),
+    every: Optional[int] = typer.Option(None, "--every", help="Split into chunks of N pages each."),
+    output: Optional[Path] = typer.Option(None, "--output", "-o", help="Output file (used with --pages)."),
+    out_dir: Optional[Path] = typer.Option(None, "--out-dir", help="Output directory for multi-file splits."),
+    json_out: bool = typer.Option(False, "--json", help="Emit JSON output."),
+) -> None:
+    from . import doc_tools
+
+    t_start = time.perf_counter()
+    try:
+        res = doc_tools.split_pdf(input_pdf, pages=pages, every=every, output_path=output, out_dir=out_dir)
+    except Exception as exc:
+        if json_out:
+            _emit_json({"success": False, "error": str(exc)})
+        else:
+            err_console.print(f"[error]✗ Split failed:[/error] {exc}")
+        raise typer.Exit(1)
+    elapsed = time.perf_counter() - t_start
+    outs: list[Path] = res["outputs"]
+    hist.append_entry(hist.make_entry(
+        input_pdf, "pdf", outs[0], "pdf",
+        "split → pdf", "pymupdf", True, elapsed, mode="split", outputs=outs,
+    ))
+    if json_out:
+        _emit_json({"success": True, "outputs": [str(p) for p in outs], "pages": res["pages"], "elapsed_s": round(elapsed, 3)})
+    else:
+        console.print(f"[success]✓ Created {len(outs)} PDF file(s)[/success] ({res['pages']} page(s))  → [accent]{outs[0].parent if len(outs) > 1 else outs[0]}[/accent]")
+
+
+@app.command("redact", help="Permanently redact matching text terms from a PDF.")
+def redact_cmd(
+    input_pdf: Path = typer.Argument(..., help="Input PDF file."),
+    output_pdf: Path = typer.Argument(..., help="Output redacted PDF file."),
+    text: List[str] = typer.Option(..., "--text", "-t", help="Text term to permanently redact (repeatable)."),
+    case_sensitive: bool = typer.Option(False, "--case-sensitive", help="Match exact casing."),
+    json_out: bool = typer.Option(False, "--json", help="Emit JSON output."),
+) -> None:
+    from . import doc_tools
+
+    t_start = time.perf_counter()
+    try:
+        res = doc_tools.redact_pdf(input_pdf, output_pdf, terms=text, case_sensitive=case_sensitive)
+    except Exception as exc:
+        if json_out:
+            _emit_json({"success": False, "error": str(exc)})
+        else:
+            err_console.print(f"[error]✗ Redact failed:[/error] {exc}")
+        raise typer.Exit(1)
+    elapsed = time.perf_counter() - t_start
+    hist.append_entry(hist.make_entry(
+        input_pdf, "pdf", output_pdf, "pdf",
+        "redact → pdf", "pymupdf", True, elapsed, mode="redact", outputs=[output_pdf],
+    ))
+    if json_out:
+        _emit_json({"success": True, "output": str(output_pdf), "redactions": res["redactions"], "elapsed_s": round(elapsed, 3)})
+    else:
+        console.print(f"[success]✓ Redacted {res['redactions']} occurrence(s)[/success]  → [accent]{output_pdf}[/accent]")
+
+
+@app.command("strip-meta", help="Strip EXIF/GPS/XMP metadata from an image or PDF.")
+def strip_meta_cmd(
+    input_file: Path = typer.Argument(..., help="Input image or PDF file."),
+    output_file: Path = typer.Argument(..., help="Output cleaned file."),
+    json_out: bool = typer.Option(False, "--json", help="Emit JSON output."),
+) -> None:
+    from . import doc_tools
+
+    t_start = time.perf_counter()
+    try:
+        res = doc_tools.strip_metadata(input_file, output_file)
+    except Exception as exc:
+        if json_out:
+            _emit_json({"success": False, "error": str(exc)})
+        else:
+            err_console.print(f"[error]✗ Metadata strip failed:[/error] {exc}")
+        raise typer.Exit(1)
+    elapsed = time.perf_counter() - t_start
+    fmt = detect_format(output_file)
+    hist.append_entry(hist.make_entry(
+        input_file, detect_format(input_file), output_file, fmt,
+        "strip-meta", "native", True, elapsed, mode="strip-meta", outputs=[output_file],
+    ))
+    if json_out:
+        _emit_json({"success": True, "output": str(output_file), "kind": res["kind"], "had_metadata": res["had_metadata"]})
+    else:
+        note = "metadata removed" if res["had_metadata"] else "no metadata found — saved clean copy"
+        console.print(f"[success]✓ Clean copy written ({note})[/success]  → [accent]{output_file}[/accent]")
+
+
+# ── OS integration: Windows context menu & shell completion ───────────────────
+
+ctx_menu_app = typer.Typer(help="Manage Windows Explorer 'Convert with morph' right-click menu.", invoke_without_command=True)
+app.add_typer(ctx_menu_app, name="context-menu")
+
+
+@ctx_menu_app.callback(invoke_without_command=True)
+def context_menu_status_cmd(ctx: typer.Context) -> None:
+    if ctx.invoked_subcommand is not None:
+        return
+    from . import os_integration
+    st = os_integration.context_menu_status()
+    if not st["supported"]:
+        console.print(f"[warning]Windows context menu is not supported on this OS ({st['reason']}).[/warning]")
+        return
+    if st["installed"]:
+        console.print(f"[success]✓ Installed[/success] at {st['key']}\n  command: [dim]{st['command']}[/dim]")
+    else:
+        console.print(f"[muted]Not installed. Run [bold]morph context-menu install[/bold] to add it (no admin required).[/muted]")
+
+
+@ctx_menu_app.command("install", help="Add 'Convert with morph' to Windows Explorer right-click menu (HKCU).")
+def context_menu_install_cmd() -> None:
+    from . import os_integration
+    try:
+        res = os_integration.install_context_menu()
+    except Exception as exc:
+        err_console.print(f"[error]✗ Failed:[/error] {exc}")
+        raise typer.Exit(1)
+    console.print(f"[success]✓ Added 'Convert with morph' context menu[/success]\n  key: [dim]{res['key']}[/dim]\n  cmd: [dim]{res['command']}[/dim]")
+
+
+@ctx_menu_app.command("uninstall", help="Remove 'Convert with morph' from Windows Explorer right-click menu.")
+def context_menu_uninstall_cmd() -> None:
+    from . import os_integration
+    try:
+        res = os_integration.uninstall_context_menu()
+    except Exception as exc:
+        err_console.print(f"[error]✗ Failed:[/error] {exc}")
+        raise typer.Exit(1)
+    msg = "Removed 'Convert with morph' context menu." if res["removed"] else "Context menu was not installed."
+    console.print(f"[success]✓ {msg}[/success]")
+
+
+@app.command("completion", help="Show shell completion setup commands (bash, zsh, fish, powershell).")
+def completion_cmd(
+    shell: str = typer.Argument("powershell", help="Target shell: bash | zsh | fish | powershell."),
+) -> None:
+    from . import os_integration
+    try:
+        typer.echo(os_integration.completion_instructions(shell))
+    except ValueError as exc:
+        err_console.print(f"[error]✗ {exc}[/error]")
+        raise typer.Exit(1)
 
 
 # ── gui ───────────────────────────────────────────────────────────────────────

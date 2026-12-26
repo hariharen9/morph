@@ -33,6 +33,25 @@ from . import history as hist_mod
 from . import ui_helpers as uih
 from .registry import ConverterSpec, detect_format, registry
 
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+    _HAS_DND = True
+except Exception:
+    DND_FILES = None
+    TkinterDnD = None
+    _HAS_DND = False
+
+
+def _parse_drop_paths(app, raw_data: str) -> list[str]:
+    """Safely parse TkDnD dropped file paths (handles spaces/braces on Windows & Unix)."""
+    try:
+        return [p for p in app.tk.splitlist(raw_data) if p]
+    except Exception:
+        return [raw_data.strip("{} ")] if raw_data.strip() else []
+
+
+_BaseApp = (type("CTkDnD", (ctk.CTk, TkinterDnD.DnDWrapper), {}) if _HAS_DND else ctk.CTk)
+
 # ── Palette ───────────────────────────────────────────────────────────────────
 BG      = "#0A0A0A"
 SURFACE = "#111111"
@@ -857,9 +876,14 @@ class DepsPanel(ctk.CTkFrame):
 # MAIN APP
 # ══════════════════════════════════════════════════════════════════════════════
 
-class App(ctk.CTk):
+class App(_BaseApp):
     def __init__(self):
         super().__init__()
+        if _HAS_DND:
+            try:
+                self.TkdndVersion = TkinterDnD._require(self)
+            except Exception:
+                pass
         self.title("morph — Universal File Converter")
         self.geometry("1160x800")
         self.minsize(880, 620)
@@ -870,10 +894,45 @@ class App(ctk.CTk):
         self._toast_lbl = ctk.CTkLabel(self._toast_f, text="", font=(SANS, 12, "bold"), text_color=BG)
         self._toast_lbl.pack(padx=18, pady=8)
         self._toast_timer = None
+        self._active_panel = "convert"
 
         self._build_sidebar()
         self._build_content()
         self._switch("convert")
+        if _HAS_DND:
+            try:
+                self.drop_target_register(DND_FILES)
+                self.dnd_bind("<<Drop>>", self._on_file_drop)
+            except Exception:
+                pass
+
+    def _on_file_drop(self, event):
+        paths = _parse_drop_paths(self, event.data)
+        if not paths:
+            return
+        if self._active_panel == "batch":
+            panel = self.panels["batch"]
+            for raw in paths:
+                p = Path(raw)
+                if p.is_file() and p not in panel._files:
+                    panel._files.append(p)
+            panel._refresh_list()
+            self.notify(f"Added {len(paths)} file(s) to Batch")
+        elif self._active_panel == "pack":
+            panel = self.panels["pack"]
+            for raw in paths:
+                p = Path(raw)
+                if p.is_file() and p not in panel._files:
+                    panel._files.append(p)
+            panel._refresh()
+            self.notify(f"Added {len(paths)} file(s) to Pack")
+        else:
+            self._switch("convert")
+            conv = self.panels["convert"]
+            conv._in_entry.delete(0, "end")
+            conv._in_entry.insert(0, paths[0])
+            conv._commit_input_text()
+            self.notify(f"Loaded {Path(paths[0]).name}")
 
     def notify(self, msg: str, error: bool = False):
         self._toast_lbl.configure(text=msg, text_color=TEXT if error else BG)
@@ -925,6 +984,7 @@ class App(ctk.CTk):
         }
 
     def _switch(self, key: str):
+        self._active_panel = key
         for k, btn in self._nav_btns.items():
             if k == key:
                 btn.configure(fg_color="#0D2B1E", text_color=ACCENT, border_width=1, border_color=ACCENT)

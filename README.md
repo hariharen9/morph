@@ -137,6 +137,27 @@ morph data.json data.yaml
 morph database.sqlite data.csv
 ```
 
+### 📄 PDF & Document Utilities
+```bash
+morph merge a.pdf b.pdf combined.pdf
+morph split book.pdf --pages 1-5 -o chapter1.pdf
+morph split book.pdf --every 10 --out-dir ./chunks/
+morph redact contract.pdf clean.pdf --text "SSN-123-45"
+morph strip-meta photo.jpg clean.jpg
+```
+
+### 🖥️ OS Integration (Drag-and-Drop, Completions, Right-Click Menu)
+```bash
+# Shell completions (bash, zsh, fish, powershell)
+morph completion powershell
+morph --install-completion
+
+# Windows Explorer "Convert with morph" right-click menu (HKCU — no admin required)
+morph context-menu install
+morph context-menu uninstall
+```
+The CustomTkinter GUI (`morph gui`) also supports native drag-and-drop across Convert, Batch, and Pack panels.
+
 ### 📄 Documents & Ebooks
 ```bash
 morph notes.md notes.docx
