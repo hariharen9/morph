@@ -1,19 +1,5 @@
 """
-progress.py — live status while a hop runs.
-
-Every conversion function is a blocking call (subprocess.run, Pillow, a
-pandas loop, ...). To show *something* live instead of a dead terminal:
-
-  • If the spec supports real progress (currently: ffmpeg-backed hops), the
-    function is called in a background thread with a `_progress(frac, status)`
-    callback injected, and a determinate Rich progress bar tracks it.
-  • Otherwise, the function still runs in a background thread, but the
-    foreground just shows an indeterminate spinner with the backend name
-    ("via pandoc", "via ffmpeg", ...) — so it's always visible *what* is
-    doing the work, even when we can't say how far along it is.
-
-Rich's Progress has its own auto-refreshing Live display, so a plain
-`thread.join()` on the main thread is enough — no manual polling loop needed.
+progress.py — live Rich terminal status while a conversion hop runs.
 """
 
 from __future__ import annotations
@@ -28,8 +14,15 @@ from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeEl
 from .registry import ConversionResult, ConverterSpec
 
 
-def run_hop(spec: ConverterSpec, input_path: Path, output_path: Path,
-            options: dict[str, Any], console: Console, *, quiet: bool = False) -> ConversionResult:
+def run_hop(
+    spec: ConverterSpec,
+    input_path: Path,
+    output_path: Path,
+    options: dict[str, Any],
+    console: Console,
+    *,
+    quiet: bool = False,
+) -> ConversionResult:
     if quiet:
         call_options = dict(options)
         if spec.supports_progress:
@@ -63,7 +56,7 @@ def run_hop(spec: ConverterSpec, input_path: Path, output_path: Path,
                 if spec.supports_progress:
                     call_options["_progress"] = _on_progress
                 result_box["result"] = spec.func(input_path, output_path, **call_options)
-            except BaseException as exc:  # noqa: BLE001 — re-raised on the main thread below
+            except BaseException as exc:  # noqa: BLE001 — re-raised on main thread
                 error_box["error"] = exc
 
         thread = threading.Thread(target=_target, daemon=True)

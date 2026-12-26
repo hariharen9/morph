@@ -1,22 +1,25 @@
 """
-deps.py — detects and (with explicit confirmation) installs external binaries
-that converters shell out to, like pandoc and ffmpeg.
+deps.py — detects, probes, and safely installs external binaries.
 
 Design rules:
   • morph NEVER installs anything silently. Every install shows the exact
-    command first and asks for a yes.
-  • morph NEVER auto-elevates. If a command needs sudo, it's part of the
-    printed command — the user sees it and approves it explicitly.
-  • Package manager + package name are resolved per-OS, since binary names
-    differ (e.g. ffmpeg on winget is "Gyan.FFmpeg", not "ffmpeg").
+    command first and asks for confirmation (unless -y is explicitly passed).
+  • Install commands are stored as argv lists (`install_argv`) — never run
+    through `shell=True` or fragile `shlex.split` on Windows.
+  • Package manager + package name are resolved per OS.
+  • `doctor_report()` checks both external binaries and key Python/native
+    capabilities so `morph doctor` tells the full truth about what works.
 """
 
 from __future__ import annotations
 
+import ctypes.util
+import importlib.util
+import os
 import platform
-import shlex
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from typing import Optional
 
@@ -24,30 +27,29 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.prompt import Confirm
 
+from .context import format_command
+
 # ── package manager registry ──────────────────────────────────────────────
 
-# order matters: first found wins on a given OS
 _MANAGERS_BY_OS = {
     "Darwin":  ["brew", "port"],
     "Linux":   ["apt", "dnf", "pacman", "zypper", "apk"],
     "Windows": ["winget", "choco", "scoop"],
 }
 
-_INSTALL_CMD = {
-    "brew":   "brew install {pkg}",
-    "port":   "sudo port install {pkg}",
-    "apt":    "sudo apt install -y {pkg}",
-    "dnf":    "sudo dnf install -y {pkg}",
-    "pacman": "sudo pacman -S --noconfirm {pkg}",
-    "zypper": "sudo zypper install -y {pkg}",
-    "apk":    "sudo apk add {pkg}",
-    "winget": "winget install --id {pkg} -e",
-    "choco":  "choco install {pkg} -y",
-    "scoop":  "scoop install {pkg}",
-    "pip":    "playwright install {pkg}", # special case for playwright browsers
+_INSTALL_ARGV: dict[str, list[str]] = {
+    "brew":   ["brew", "install", "{pkg}"],
+    "port":   ["sudo", "port", "install", "{pkg}"],
+    "apt":    ["sudo", "apt", "install", "-y", "{pkg}"],
+    "dnf":    ["sudo", "dnf", "install", "-y", "{pkg}"],
+    "pacman": ["sudo", "pacman", "-S", "--noconfirm", "{pkg}"],
+    "zypper": ["sudo", "zypper", "install", "-y", "{pkg}"],
+    "apk":    ["sudo", "apk", "add", "{pkg}"],
+    "winget": ["winget", "install", "--id", "{pkg}", "-e"],
+    "choco":  ["choco", "install", "{pkg}", "-y"],
+    "scoop":  ["scoop", "install", "{pkg}"],
 }
 
-# binary -> {package_manager: package_name}, only where it differs from the binary name
 _PACKAGE_NAMES: dict[str, dict[str, str]] = {
     "ffmpeg": {"winget": "Gyan.FFmpeg", "scoop": "ffmpeg"},
     "pandoc": {"winget": "JohnMacFarlane.Pandoc"},
@@ -56,39 +58,44 @@ _PACKAGE_NAMES: dict[str, dict[str, str]] = {
         "apt": "calibre", "dnf": "calibre", "pacman": "calibre",
         "brew": "calibre", "winget": "calibre.calibre", "choco": "calibre",
     },
-    "soffice": {  # LibreOffice headless binary
+    "soffice": {
         "apt": "libreoffice", "dnf": "libreoffice", "pacman": "libreoffice-fresh",
         "brew": "libreoffice", "winget": "TheDocumentFoundation.LibreOffice",
         "choco": "libreoffice-fresh",
     },
-    "playwright": {"winget": "chromium", "apt": "chromium", "brew": "chromium", "dnf": "chromium", "pacman": "chromium", "scoop": "chromium"},
     "wkhtmltopdf": {"winget": "wkhtmltopdf.wkhtmltox"},
+    "gtk3": {
+        "winget": "tschoonj.GTKForWindows",
+        "choco": "gtk-runtime",
+        "scoop": "gtk",
+        "brew": "pango",
+        "apt": "libpango-1.0-0",
+        "pacman": "pango",
+        "dnf": "pango",
+    },
 }
 
-# extra one-line context shown to the user about *why* they need this
+_VERSION_ARGS: dict[str, list[str]] = {
+    "ffmpeg": ["-version"],
+    "pandoc": ["--version"],
+    "tesseract": ["--version"],
+    "ebook-convert": ["--version"],
+    "soffice": ["--version"],
+    "jupyter": ["--version"],
+    "wkhtmltopdf": ["--version"],
+}
+
 _WHY = {
     "pandoc": "converts between document formats (docx, md, html, epub, ...)",
-    "ffmpeg": "converts audio and video files",
-    "soffice": "converts legacy office formats pandoc can't read directly",
-    "wkhtmltopdf": "renders documents to PDF (a lightweight PDF engine)",
+    "ffmpeg": "converts audio, video, GIFs, and extracts media streams",
+    "soffice": "converts legacy office formats (doc, xls, ppt) via LibreOffice",
+    "wkhtmltopdf": "renders documents to PDF (lightweight PDF engine)",
     "xelatex": "renders documents to PDF with full LaTeX/typography support",
-    "ebook-convert": "converts ebook formats (epub, mobi, azw3) — ships as part of Calibre",
-    "playwright": "installs a headless Chromium browser to render Javascript (for --js)",
-    "pymupdf": "extracts text, layout, and images from digital PDFs without OCR",
-    "pdfplumber": "extracts tables and structured data from PDFs",
-    "pdf2docx": "converts PDFs to DOCX with layout preserved",
-    "py7zr": "reads and writes 7-Zip (.7z) archives",
-    "rarfile": "extracts RAR archives (creation requires a proprietary tool)",
-    "pysubs2": "converts subtitle formats (srt, vtt, ass, ssa, sub, sami) with timing and style preserved",
-    "tomlkit": "reads and writes TOML files, preserving comments and key ordering",
-    "nbconvert": "exports Jupyter notebooks to HTML, PDF, Python, Markdown and more (with real cell outputs)",
-    "img2pdf": "embeds images into PDF without transcoding — lossless, smaller files than Pillow's PDF writer",
-    "rawpy": "decodes Camera RAW files (CR2, NEF, ARW, DNG, RAF, ORF, RW2, etc.) via LibRaw",
-    "qrcode": "generates QR codes from text or URLs as images",
-    "pyzbar": "decodes QR codes and barcodes from images",
-    "markdownify": "converts HTML to Markdown preserving tables, code blocks, and document structure",
-    "weasyprint": "renders HTML+CSS directly to PDF — faithful to modern CSS (flexbox, grid, custom fonts)",
-    "gtk3": "provides Cairo/Pango/GObject libraries (required by WeasyPrint for PDF rendering)",
+    "ebook-convert": "converts ebook formats (epub, mobi, azw3) — part of Calibre",
+    "jupyter": "exports Jupyter notebooks (.ipynb) via nbconvert",
+    "tesseract": "performs OCR text extraction from images and scanned PDFs",
+    "playwright": "installs headless Chromium to render JavaScript pages (for --js)",
+    "gtk3": "provides Cairo/Pango/GObject libraries required by WeasyPrint/CairoSVG",
 }
 
 
@@ -98,6 +105,17 @@ class DependencyStatus:
     installed: bool
     manager: Optional[str]
     install_cmd: Optional[str]
+    install_argv: Optional[list[str]] = None
+    path: Optional[str] = None
+    version: Optional[str] = None
+    health_ok: bool = True
+    health_note: str = ""
+    why: str = ""
+
+
+def _build_argv(mgr: str, pkg: str) -> list[str]:
+    template = _INSTALL_ARGV[mgr]
+    return [part.format(pkg=pkg) for part in template]
 
 
 def detect_package_manager() -> Optional[str]:
@@ -110,109 +128,192 @@ def detect_package_manager() -> Optional[str]:
 
 _path_refreshed = False
 
-def is_installed(binary: str) -> bool:
-    global _path_refreshed
-    if shutil.which(binary):
-        return True
-        
-    if platform.system() == "Windows" and not _path_refreshed:
-        _refresh_windows_path()
-        _path_refreshed = True
-        return shutil.which(binary) is not None
-        
-    return False
 
+def _refresh_windows_path() -> None:
+    """Pull the latest PATH from the Windows Registry into this process."""
+    if platform.system() != "Windows":
+        return
+    import winreg
 
-def check(binary: str) -> DependencyStatus:
-    if binary == "gtk3":
-        import ctypes.util
-        import platform
-        installed = False
+    new_paths: list[str] = []
+    for root, subkey in (
+        (winreg.HKEY_LOCAL_MACHINE, r"System\CurrentControlSet\Control\Session Manager\Environment"),
+        (winreg.HKEY_CURRENT_USER, r"Environment"),
+    ):
         try:
-            if platform.system() == "Windows":
-                _refresh_windows_path()
-            lib = ctypes.util.find_library("gobject-2.0") or ctypes.util.find_library("libgobject-2.0-0")
-            if lib:
-                installed = True
-            else:
-                import weasyprint
-                installed = True
+            with winreg.OpenKey(root, subkey) as key:
+                val, _ = winreg.QueryValueEx(key, "Path")
+                new_paths.extend(p for p in val.split(os.pathsep) if p)
         except Exception:
             pass
 
-        if installed:
-            return DependencyStatus(binary, True, None, None)
+    well_known = [
+        r"C:\Program Files\Tesseract-OCR",
+        r"C:\Program Files (x86)\Tesseract-OCR",
+        r"C:\Program Files\wkhtmltopdf\bin",
+        r"C:\Program Files (x86)\wkhtmltopdf\bin",
+        r"C:\Program Files\LibreOffice\program",
+        r"C:\Program Files (x86)\LibreOffice\program",
+        r"C:\Program Files\Calibre2",
+    ]
+    for p in well_known:
+        if os.path.exists(p):
+            new_paths.append(p)
 
-        system = platform.system()
-        if system == "Windows":
+    existing = {p.lower() for p in os.environ.get("PATH", "").split(os.pathsep) if p}
+    additions = [p for p in new_paths if p.lower() not in existing]
+    if additions:
+        os.environ["PATH"] = os.environ.get("PATH", "") + os.pathsep + os.pathsep.join(additions)
+
+
+def find_binary(binary: str) -> Optional[str]:
+    global _path_refreshed
+    found = shutil.which(binary)
+    if found:
+        return found
+    if platform.system() == "Windows" and not _path_refreshed:
+        _refresh_windows_path()
+        _path_refreshed = True
+        return shutil.which(binary)
+    return None
+
+
+def is_installed(binary: str) -> bool:
+    if binary in ("gtk3", "playwright"):
+        return check(binary).installed
+    if binary == "jupyter":
+        return find_binary("jupyter") is not None or importlib.util.find_spec("nbconvert") is not None
+    return find_binary(binary) is not None
+
+
+def _probe_version(binary: str, path: str) -> Optional[str]:
+    args = _VERSION_ARGS.get(binary)
+    if not args:
+        return None
+    try:
+        res = subprocess.run(
+            [path, *args],
+            capture_output=True, text=True, timeout=5, errors="replace",
+        )
+        out = (res.stdout or res.stderr or "").strip()
+        return out.splitlines()[0][:100] if out else None
+    except Exception:
+        return None
+
+
+def _check_gtk3() -> DependencyStatus:
+    why = _WHY.get("gtk3", "")
+    installed = False
+    note = ""
+    try:
+        if platform.system() == "Windows":
+            _refresh_windows_path()
+        lib = ctypes.util.find_library("gobject-2.0") or ctypes.util.find_library("libgobject-2.0-0")
+        if lib:
+            installed = True
+            note = f"found {lib}"
+        else:
+            import weasyprint  # noqa: F401
+            installed = True
+            note = "weasyprint import succeeded"
+    except Exception as exc:
+        note = str(exc).splitlines()[0][:120] if str(exc) else "missing"
+
+    if installed:
+        return DependencyStatus("gtk3", True, None, None, None, None, None, True, note, why)
+
+    system = platform.system()
+    active_mgr = detect_package_manager()
+    argv: Optional[list[str]] = None
+    mgr: Optional[str] = active_mgr
+
+    if system == "Windows":
+        if active_mgr == "choco":
+            argv = ["choco", "install", "gtk-runtime", "-y"]
+        elif active_mgr == "scoop":
+            argv = ["scoop", "install", "gtk"]
+        else:
             mgr = "winget"
-            cmd = "winget install tschoonj.GTKForWindows"
-            active_mgr = detect_package_manager()
-            if active_mgr == "choco":
-                mgr = "choco"
-                cmd = "choco install gtk-runtime -y"
-            elif active_mgr == "scoop":
-                mgr = "scoop"
-                cmd = "scoop install gtk"
-        elif system == "Darwin":
-            mgr = "brew"
-            cmd = "brew install pango cairo"
+            argv = ["winget", "install", "--id", "tschoonj.GTKForWindows", "-e"]
+    elif system == "Darwin":
+        mgr = "brew"
+        argv = ["brew", "install", "pango", "cairo"]
+    else:
+        if active_mgr == "pacman":
+            argv = ["sudo", "pacman", "-S", "--noconfirm", "pango", "cairo"]
+        elif active_mgr == "dnf":
+            argv = ["sudo", "dnf", "install", "-y", "pango", "cairo"]
         else:
             mgr = "apt"
-            cmd = "sudo apt install -y libpango-1.0-0 libpangoft2-1.0-0"
-            active_mgr = detect_package_manager()
-            if active_mgr == "pacman":
-                mgr = "pacman"
-                cmd = "sudo pacman -S --noconfirm pango cairo"
-            elif active_mgr == "dnf":
-                mgr = "dnf"
-                cmd = "sudo dnf install -y pango cairo"
+            argv = ["sudo", "apt", "install", "-y", "libpango-1.0-0", "libpangoft2-1.0-0"]
 
-        return DependencyStatus(binary, False, mgr, cmd)
+    return DependencyStatus(
+        "gtk3", False, mgr, format_command(argv), argv, None, None, False, note, why
+    )
 
+
+def _check_playwright() -> DependencyStatus:
+    why = _WHY.get("playwright", "")
+    installed = False
+    has_cli = find_binary("playwright") is not None
+    note = ""
+    if has_cli:
+        try:
+            from playwright.sync_api import sync_playwright
+            with sync_playwright() as p:
+                exe = p.chromium.executable_path
+                if os.path.exists(exe):
+                    installed = True
+                    note = exe
+        except Exception as exc:
+            note = str(exc).splitlines()[0][:120]
+    argv = [sys.executable, "-m", "playwright", "install", "chromium"] if has_cli else [
+        sys.executable, "-m", "pip", "install", "morphconv[web]"
+    ]
+    return DependencyStatus(
+        "playwright", installed, "pip", format_command(argv), argv, None, None, installed, note, why
+    )
+
+
+def check(binary: str, *, probe_version: bool = False) -> DependencyStatus:
+    if binary == "gtk3":
+        return _check_gtk3()
     if binary == "playwright":
-        installed = False
-        has_cli = is_installed("playwright")
-        
-        if has_cli:
-            try:
-                import os
-                from playwright.sync_api import sync_playwright
-                with sync_playwright() as p:
-                    if os.path.exists(p.chromium.executable_path):
-                        installed = True
-            except Exception:
-                pass
-                
-        cmd = "playwright install chromium" if has_cli else "pip install morphconv[web]"
-        return DependencyStatus(binary, installed, "pip", cmd)
+        return _check_playwright()
 
-    if is_installed(binary):
-        return DependencyStatus(binary, True, None, None)
+    why = _WHY.get(binary, "")
+    found = find_binary(binary)
+    if binary == "jupyter" and not found:
+        if importlib.util.find_spec("nbconvert") is not None:
+            return DependencyStatus(
+                "jupyter", True, None, None, None,
+                path=f"{sys.executable} -m nbconvert",
+                version=None, health_ok=True,
+                health_note="using python module nbconvert",
+                why=why,
+            )
+
+    if found:
+        ver = _probe_version(binary, found) if probe_version else None
+        return DependencyStatus(binary, True, None, None, None, found, ver, True, "", why)
+
     mgr = detect_package_manager()
     if not mgr:
-        return DependencyStatus(binary, False, None, None)
+        return DependencyStatus(binary, False, None, None, None, None, None, False, "no package manager found", why)
     pkg = _PACKAGE_NAMES.get(binary, {}).get(mgr, binary)
-    cmd = _INSTALL_CMD[mgr].format(pkg=pkg)
-    return DependencyStatus(binary, False, mgr, cmd)
+    argv = _build_argv(mgr, pkg)
+    return DependencyStatus(binary, False, mgr, format_command(argv), argv, None, None, False, "", why)
 
 
 def ensure(binary: str, console: Optional[Console] = None, *, assume_yes: bool = False) -> bool:
-    """
-    Make sure `binary` is available, prompting to install it if not.
-    Returns True if the binary is usable by the time this returns.
-
-    assume_yes=True skips the confirmation prompt (e.g. `morph convert -y`)
-    but morph still ALWAYS shows the exact command before running it — the
-    only thing -y skips is the interactive "are you sure?", never visibility.
-    """
+    """Ensure `binary` is installed, prompting before running an argv install."""
     console = console or Console()
     status = check(binary)
     if status.installed:
         return True
 
-    why = _WHY.get(binary, "is required for this conversion")
-    if not status.manager:
+    why = status.why or _WHY.get(binary, "is required for this conversion")
+    if not status.install_argv:
         console.print(Panel.fit(
             f"[warning]{binary}[/warning] {why}, but it isn't installed and "
             f"morph couldn't find a supported package manager on this system.\n\n"
@@ -233,7 +334,7 @@ def ensure(binary: str, console: Optional[Console] = None, *, assume_yes: bool =
 
     console.print(f"[info]→ running:[/info] {status.install_cmd}")
     try:
-        result = subprocess.run(shlex.split(status.install_cmd))
+        result = subprocess.run(status.install_argv)
     except FileNotFoundError as e:
         console.print(f"[error]✗ Could not run installer:[/error] {e}")
         return False
@@ -242,8 +343,6 @@ def ensure(binary: str, console: Optional[Console] = None, *, assume_yes: bool =
         console.print(f"[error]✗ Install command exited with status {result.returncode}[/error]")
         return False
 
-    # The installer might have updated the system PATH registry, but the current terminal 
-    # process won't see it until restarted. Let's force a refresh in the current process.
     if not is_installed(binary):
         _refresh_windows_path()
 
@@ -251,48 +350,82 @@ def ensure(binary: str, console: Optional[Console] = None, *, assume_yes: bool =
         console.print(f"[success]✓ {binary} installed successfully[/success]")
         return True
 
-    console.print(f"[error]✗ Install finished but {binary} still isn't on PATH.[/error]")
+    console.print(f"[error]✗ Install finished but {binary} still isn't on PATH (you may need a new terminal).[/error]")
     return False
 
 
-def _refresh_windows_path() -> None:
-    """Forces the current Python process to pull the latest PATH from the Windows Registry."""
-    if platform.system() != "Windows":
-        return
-    import os
-    import winreg
-    
-    new_paths = []
-    
-    try:
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"System\CurrentControlSet\Control\Session Manager\Environment") as key:
-            sys_path, _ = winreg.QueryValueEx(key, "Path")
-            new_paths.extend(sys_path.split(os.pathsep))
-    except Exception:
-        pass
-        
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Environment") as key:
-            user_path, _ = winreg.QueryValueEx(key, "Path")
-            new_paths.extend(user_path.split(os.pathsep))
-    except Exception:
-        pass
-        
-    # Hardcode well-known locations for badly behaved installers that don't add to PATH at all
-    well_known = [
-        r"C:\Program Files\Tesseract-OCR",
-        r"C:\Program Files (x86)\Tesseract-OCR",
-        r"C:\Program Files\wkhtmltopdf\bin",
-        r"C:\Program Files (x86)\wkhtmltopdf\bin",
-    ]
-    for p in well_known:
-        if os.path.exists(p) and p not in new_paths:
-            new_paths.append(p)
-            
-    if new_paths:
-        os.environ["PATH"] = os.environ.get("PATH", "") + os.pathsep + os.pathsep.join(new_paths)
-
-
 def ensure_all(binaries: list[str], console: Optional[Console] = None, *, assume_yes: bool = False) -> bool:
-    """Ensure every binary in the list is available. Stops at first failure."""
     return all(ensure(b, console, assume_yes=assume_yes) for b in binaries)
+
+
+def doctor_report(binaries: Optional[list[str]] = None) -> dict:
+    """Comprehensive runtime health report for `morph doctor`."""
+    from .registry import registry
+
+    bin_list = sorted(binaries if binaries is not None else registry.known_binaries())
+    binary_statuses = [check(b, probe_version=True) for b in bin_list]
+
+    # Check key Python capabilities
+    optional_checks = [
+        ("pymupdf (fitz)", "fitz"),
+        ("pdfplumber", "pdfplumber"),
+        ("pdf2docx", "pdf2docx"),
+        ("pillow", "PIL"),
+        ("pillow-heif", "pillow_heif"),
+        ("pillow-avif", "pillow_avif"),
+        ("cairosvg", "cairosvg"),
+        ("weasyprint", "weasyprint"),
+        ("rawpy", "rawpy"),
+        ("qrcode", "qrcode"),
+        ("pyzbar", "pyzbar"),
+        ("vtracer", "vtracer"),
+        ("py7zr", "py7zr"),
+        ("rarfile", "rarfile"),
+        ("pysubs2", "pysubs2"),
+        ("tomlkit", "tomlkit"),
+        ("nbconvert", "nbconvert"),
+        ("img2pdf", "img2pdf"),
+        ("trafilatura", "trafilatura"),
+        ("markdownify", "markdownify"),
+        ("yt-dlp", "yt_dlp"),
+        ("bpy (3D optional)", "bpy"),
+        ("crawl4ai (web optional)", "crawl4ai"),
+    ]
+    python_caps: list[dict] = []
+    for label, mod in optional_checks:
+        ok = importlib.util.find_spec(mod) is not None
+        note = ""
+        if ok and mod in ("weasyprint", "cairosvg", "pyzbar"):
+            try:
+                __import__(mod)
+            except Exception as exc:
+                ok = False
+                note = str(exc).splitlines()[0][:100]
+        python_caps.append({"name": label, "module": mod, "ok": ok, "note": note})
+
+    # Check registry invariants
+    reg_issues = registry.validate()
+
+    return {
+        "platform": platform.platform(),
+        "python": sys.version.split()[0],
+        "package_manager": detect_package_manager(),
+        "total_formats": len(registry.all_formats()),
+        "total_primary_routes": len(registry._edges),
+        "total_specs": len(registry.all_specs()),
+        "registry_issues": reg_issues,
+        "binaries": [
+            {
+                "binary": s.binary,
+                "installed": s.installed,
+                "path": s.path,
+                "version": s.version,
+                "install_cmd": s.install_cmd,
+                "health_ok": s.health_ok,
+                "health_note": s.health_note,
+                "why": s.why,
+            }
+            for s in binary_statuses
+        ],
+        "python_capabilities": python_caps,
+    }
