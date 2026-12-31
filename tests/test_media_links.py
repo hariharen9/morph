@@ -92,7 +92,7 @@ def test_link_to_srt_downloads_the_subtitles(site):
 
 def test_a_page_without_video_says_so_and_writes_nothing(site):
     base, _root, work = site
-    res = runner.invoke(app, ["run", f"{base}/plain/", "mp4"])
+    res = runner.invoke(app, ["run", f"{base}/plain/", "srt"])
     assert res.exit_code != 0
     assert "No video or sound was found" in res.output
     assert not list(work.iterdir())
