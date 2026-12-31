@@ -259,7 +259,7 @@ A progress line shows what is being converted. Files that fail are listed with t
 ## 🗂️ Supported Formats
 
 > - **Interactive visual map:** open [docs/formats-map.html](docs/formats-map.html) in any browser to explore routes, SVG hub graphs, the From × To heatmap matrix, alternate backends/intents, and copyable commands.
-> - **Full Markdown table:** see [FORMATS.md](FORMATS.md) (**164 formats, 2,479 direct conversions**, plus everything reachable in several steps).
+> - **Full Markdown table:** see [FORMATS.md](FORMATS.md) (**164 formats, 2,491 direct conversions**, plus everything reachable in several steps).
 
 ```mermaid
 flowchart LR
