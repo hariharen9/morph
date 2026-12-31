@@ -96,8 +96,10 @@ jobs:
           "$exe" b.png webp
           "$exe" b.png svg     # runs in a worker process
           "$exe" b.png pdf
+          echo '{"cells":[{"cell_type":"markdown","metadata":{},"source":["# Hi"]}],"metadata":{},"nbformat":4,"nbformat_minor":4}' > n.ipynb
+          "$exe" n.ipynb html
           grep -q 01234 a.json
-          test -s a.parquet && test -s b.webp && test -s b.svg && test -s b.pdf
+          test -s a.parquet && test -s b.webp && test -s b.svg && test -s b.pdf && test -s n.html
 
       - name: Package Unix Binary
         if: runner.os != 'Windows'

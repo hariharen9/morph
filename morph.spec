@@ -1,14 +1,21 @@
 # -*- mode: python ; coding: utf-8 -*-
+import os
+
+from jupyter_core.paths import jupyter_path
 from PyInstaller.utils.hooks import collect_submodules
 
 # Converters and heavy libraries are imported on demand, so PyInstaller cannot see them by itself.
 hidden = collect_submodules('morph') + ['chardet', 'openpyxl', 'pandas', 'trafilatura', 'xlsxwriter', 'xlrd', 'odf', 'pyarrow.feather', 'pyarrow.orc', 'pyarrow.parquet']
 
+# nbconvert keeps its page templates outside the package, in share/jupyter.
+templates = next((p for p in jupyter_path('nbconvert', 'templates') if os.path.isdir(os.path.join(p, 'lab'))), None)
+datas = [(templates, 'share/jupyter/nbconvert/templates')] if templates else []
+
 a = Analysis(
     ['morph_entry.py'],
     pathex=[],
     binaries=[],
-    datas=[],
+    datas=datas,
     hiddenimports=hidden,
     hookspath=[],
     hooksconfig={},

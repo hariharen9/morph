@@ -58,19 +58,19 @@ def test_extract_audio_passes_bitrate(dummy_files, mocker):
 
 def test_another_backend_takes_over_when_the_first_choice_fails(dummy_files, monkeypatch):
     import dataclasses
+    import json
     from morph import engine
 
     def broken(i, o, **kw):
         raise RuntimeError("tool crashed")
 
-    plan = engine.plan_conversion(dummy_files["md"], dummy_files["dir"] / "doc.html", raw_config={})
-    first = plan.path[0].backend
+    plan = engine.plan_conversion(dummy_files["csv"], dummy_files["dir"] / "data.json", raw_config={})
     plan.path = [dataclasses.replace(plan.path[0], func=broken)]
     report = engine.execute_plan(plan, raw_config={})
 
     assert report.success, report.error
-    assert "Hello World" in (dummy_files["dir"] / "doc.html").read_text(encoding="utf-8")
-    assert any(first in w for w in report.warnings)
+    assert json.loads((dummy_files["dir"] / "data.json").read_text(encoding="utf-8")) == [{"a": 1, "b": 2, "c": 3}]
+    assert any("tool crashed" in w for w in report.warnings)
 
 
 def test_vtracer_vectorization(dummy_files):
@@ -148,6 +148,8 @@ def test_obj_to_image_draws_the_model(dummy_files):
 def test_gtk3_dependency_check(mocker):
     from morph.deps import check
     mocker.patch("morph.deps.platform.system", return_value="Windows")
+    mocker.patch("morph.deps._refresh_windows_path")  # reads the registry, which only exists on Windows
+    mocker.patch("morph.deps.detect_package_manager", return_value="winget")
     
     # 1. Mock ctypes.util.find_library to return a path (meaning installed)
     mock_find = mocker.patch("ctypes.util.find_library", return_value="some_gobject_lib")
