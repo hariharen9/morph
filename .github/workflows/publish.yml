@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - 'v*.*.*'
+  # A manual run builds and tests the executables without publishing anything.
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -11,6 +13,9 @@ permissions:
 jobs:
   pypi-publish:
     name: Build and publish Python package
+    # PyPI versions cannot be replaced, so publish only once every executable works.
+    needs: build-executables
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -75,19 +80,24 @@ jobs:
       - name: Build Executable
         run: pyinstaller morph.spec
 
-      - name: Smoke Test Executable (Unix)
-        if: runner.os != 'Windows'
+      - name: Smoke test
+        shell: bash
         run: |
-          ./dist/morph --version
-          ./dist/morph formats --json > /dev/null
-          ./dist/morph doctor --json > /dev/null
-
-      - name: Smoke Test Executable (Windows)
-        if: runner.os == 'Windows'
-        run: |
-          .\dist\morph.exe --version
-          .\dist\morph.exe formats --json > $null
-          .\dist\morph.exe doctor --json > $null
+          exe="$PWD/dist/morph"
+          "$exe" --version
+          "$exe" formats --json > /dev/null
+          "$exe" doctor --json > /dev/null
+          mkdir smoke && cd smoke
+          printf 'id,zip\n1,01234\n' > a.csv
+          python -c "from PIL import Image; Image.new('RGB', (64, 64), 'red').save('b.png')"
+          "$exe" a.csv xlsx
+          "$exe" a.xlsx json
+          "$exe" a.csv parquet
+          "$exe" b.png webp
+          "$exe" b.png svg     # runs in a worker process
+          "$exe" b.png pdf
+          grep -q 01234 a.json
+          test -s a.parquet && test -s b.webp && test -s b.svg && test -s b.pdf
 
       - name: Package Unix Binary
         if: runner.os != 'Windows'
@@ -103,6 +113,7 @@ jobs:
           mv dist/morph.exe artifacts/${{ matrix.artifact_name }}
           
       - name: Upload Release Asset
+        if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
         with:
           files: artifacts/${{ matrix.artifact_name }}
@@ -125,6 +136,7 @@ jobs:
   scoop-publish:
     name: Publish to Scoop
     needs: build-executables
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     steps:
       - name: Extract Version
@@ -178,6 +190,7 @@ jobs:
   homebrew-publish:
     name: Publish to Homebrew
     needs: build-executables
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     steps:
       - name: Extract Version

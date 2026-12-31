@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "morphconv"
-version = "1.1.1"
+version = "2.0.0"
 description = "morph — convert almost any file to another format, from the terminal or a window"
 readme = "README.md"
 license = { text = "MIT" }

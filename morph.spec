@@ -2,7 +2,7 @@
 from PyInstaller.utils.hooks import collect_submodules
 
 # Converters and heavy libraries are imported on demand, so PyInstaller cannot see them by itself.
-hidden = collect_submodules('morph')
+hidden = collect_submodules('morph') + ['chardet', 'openpyxl', 'pandas', 'trafilatura', 'xlsxwriter', 'xlrd', 'odf', 'pyarrow.feather', 'pyarrow.orc', 'pyarrow.parquet']
 
 a = Analysis(
     ['morph_entry.py'],
