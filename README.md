@@ -50,43 +50,43 @@ Whether you are rendering a 3D `.blend` file to a `.png`, scraping a Wikipedia a
 
 ## 📦 Installation
 
-`morph` is natively distributed across all major operating systems. You do not need Python installed to use the standalone binaries!
+Pick whichever you already use. The website is at [morphcli.netlify.app](https://morphcli.netlify.app).
 
-### Windows
-```powershell
-# via Winget (Recommended)
-winget install hariharen.morph
-
-# via Scoop
-scoop bucket add morph https://github.com/hariharen9/scoop-bucket.git
-scoop install morph
+### uv, pipx or pip
+```bash
+uv tool install morphconv      # recommended; uv brings its own Python
+pipx install morphconv
+pip install morphconv
 ```
 
-### macOS & Linux
+With all the extras (speech recognition, Blender, and a browser for pages that need JavaScript):
 ```bash
-# via Homebrew
+uv tool install "morphconv[all]"
+pipx install "morphconv[all]"
+pip install "morphconv[all]"
+```
+Blender itself is only published for Python 3.11 and 3.13; on other versions the rest is installed without it. With uv or pipx you can choose: `uv tool install --python 3.13 "morphconv[all]"`. To add just one extra, use `morphconv[speech]`, `morphconv[3d]` or `morphconv[web]`.
+
+### Homebrew (macOS and Linux)
+```bash
 brew tap hariharen9/homebrew-tap
 brew install morph
 ```
 
-### Python Ecosystem (PyPI)
-If you prefer managing via `pip` (or `pipx`), install it globally:
-```bash
-pipx install morphconv
+### Scoop (Windows)
+```powershell
+scoop bucket add morph https://github.com/hariharen9/scoop-bucket
+scoop install morph
 ```
 
-### Development (Source)
+### Standalone programs
+Homebrew and Scoop install a standalone program that does not need Python. You can also [download it](https://github.com/hariharen9/morph/releases/latest) yourself. It does not include the extras.
+
+### Development (source)
 ```bash
 git clone https://github.com/hariharen9/morph.git
 cd morph
-pip install -e .
-```
-
-`morph` relies on native Python libraries for data, web, and archives. For massive specialized packages, `morph` uses optional extras to keep your base installation blazing fast. If you need them, simply install them:
-```bash
-pip install -e ".[3d]"   # Installs bpy (Blender) for 3D conversions
-pip install -e ".[web]"  # Installs crawl4ai and playwright for heavy JS rendering
-pip install -e ".[speech]"  # Installs faster-whisper to turn speech into text and subtitles
+pip install -e ".[dev]"
 ```
 
 For domain-specific external binaries (e.g., `ffmpeg`, `pandoc`), you don't need to install these upfront — `morph` will intelligently prompt you to install them the first time they are needed.
@@ -199,14 +199,17 @@ morph clip.mp4 gif --help          # the options of any conversion
 ```
 
 ### 🌐 Web & Remote Files
-Fetch data directly from the internet and transform it locally in one step. `morph` natively embeds `yt-dlp` to download almost any media from the web.
+Fetch data directly from the internet and transform it locally in one step. `morph` includes `yt-dlp`, so a YouTube link works like a file.
 
 ```bash
-# Natively download video from YouTube, Twitter, etc.
-morph https://youtube.com/watch?v=... video.mp4
+# A YouTube video, named after its title
+morph "https://youtube.com/watch?v=..." mp4
+morph "https://youtube.com/watch?v=..." mp4 --max-height 720
 
-# Extract audio only from a remote video with metadata embedded
-morph https://youtube.com/watch?v=... audio.mp3 --audio
+# Only its sound, its subtitles, or 5 seconds of it as a GIF
+morph "https://youtube.com/watch?v=..." mp3
+morph "https://youtube.com/watch?v=..." srt
+morph "https://youtube.com/watch?v=..." gif --start 00:01:10 --duration 5
 
 # Scrape an article into clean Markdown (via trafilatura)
 morph https://en.wikipedia.org/wiki/Graph_theory graph_theory.md
@@ -217,6 +220,8 @@ morph https://raw.githubusercontent.com/owid/covid-19-data/master/public/data/la
 # Scrape a JavaScript-heavy page (requires morphconv[web])
 morph https://example.com/dynamic-article doc.pdf --js
 ```
+
+Keep the quotes around the link: YouTube addresses contain characters that terminals treat specially. YouTube needs [Deno](https://deno.com) or [Node.js](https://nodejs.org) on your computer for its full range of formats, and FFmpeg to join picture and sound. Download only what you have the right to use.
 
 ### 🧊 3D Models & Rendering (Powered by Blender/`bpy`)
 Seamlessly convert between 3D formats, or utilize headless rendering to generate images of your models.

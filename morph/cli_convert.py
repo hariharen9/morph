@@ -33,7 +33,8 @@ from rich.table import Table
 from . import config as cfg_mod
 from . import deps, engine
 from .cli_common import (OptionError, console, emit_json, err_console, fail, flags_of, fmt_bytes, interactive, parse_options, split_tokens)
-from .formats import describe, group_targets, normalize, recommended_targets, suggest, with_format
+from .formats import MEDIA_LINK_TARGETS, describe, group_targets, normalize, recommended_targets, suggest, with_format
+from .context import InputProblem
 from .registry import ConverterSpec, registry
 from .ui_helpers import quality_label, tool_name, tools_used
 
@@ -119,6 +120,25 @@ def _name_for_url(url: str) -> str:
     return re.sub(r"[^\w.\- ]+", "_", last).strip("_. ")[:80] or "page"
 
 
+def suggested_targets(source: str, src: str, reachable: Any) -> list[str]:
+    """The best few targets. A link to a video site is about the video, not the page."""
+    from .converters.media_links import is_media_site
+
+    if src == "url" and is_media_site(source):
+        return [f for f in MEDIA_LINK_TARGETS if f in set(reachable)]
+    return recommended_targets(src, reachable)
+
+
+def named_by_title(source: str, output: Path, route: list[ConverterSpec]) -> Path:
+    """`watch.mp4` says nothing, so a downloaded video gets its title as file name."""
+    from .converters.media_links import title_for
+
+    if not is_url(source) or not route or route[0].backend != "yt-dlp":
+        return output
+    ending = output.name[len(with_format(Path(_name_for_url(source)), "x").stem):] if output.name.startswith(_name_for_url(source)) else output.suffix
+    return output.with_name(title_for(source) + ending)
+
+
 def _default_output(source: str, fmt: str, out: Optional[Path]) -> Path:
     base = with_format(Path(_name_for_url(source) if is_url(source) else source), fmt)
     if out is not None and (out.is_dir() or not out.suffix):
@@ -136,7 +156,7 @@ def print_targets(source: str, src: str) -> dict[str, list[ConverterSpec]]:
     """What a file can become, most useful first. Returns the runnable targets in the order numbered."""
     reach = registry.reachable_targets(src, is_available=deps.edge_available)
     ready = {t: p for t, p in reach.items() if not deps.missing_requirements(p)}
-    best = recommended_targets(src, ready)
+    best = suggested_targets(source, src, ready)
     size = "" if is_url(source) or not Path(source).exists() else f", {fmt_bytes(Path(source).stat().st_size)}"
     console.print(f"\n[bold]{escape(Path(source).name if not is_url(source) else source)}[/bold]  [muted]{describe(src)}{size}[/muted]\n")
     grid = Table(box=None, show_header=False, pad_edge=False, padding=(0, 2, 0, 0))
@@ -165,7 +185,7 @@ def _ask_target(source: str, src: str, settings: Settings) -> str:
             emit_json({"input": source, "format": src, "targets": sorted(reach)})
         elif print_targets(source, src):
             console.print("\n[muted]Add one of these after the file name, e.g.[/muted] morph "
-                          f"{escape(Path(source).name)} {next(iter(recommended_targets(src, registry.reachable_targets(src))), 'pdf')}")
+                          f"{escape(source if is_url(source) else Path(source).name)} {next(iter(suggested_targets(source, src, registry.reachable_targets(src))), 'pdf')}")
         raise typer.Exit(0)
     targets = list(print_targets(source, src))
     if not targets:
@@ -173,7 +193,7 @@ def _ask_target(source: str, src: str, settings: Settings) -> str:
     console.print()
     while True:
         answer = typer.prompt("Convert to (name or number)", default=targets[0]).strip().lower()
-        if answer.isdigit() and 1 <= int(answer) <= len(recommended_targets(src, targets)):
+        if answer.isdigit() and 1 <= int(answer) <= len(suggested_targets(source, src, targets)):
             return targets[int(answer) - 1]
         if normalize(answer) in targets:
             return normalize(answer)
@@ -361,7 +381,7 @@ def open_path(path: Path) -> None:
         subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def convert_one(source: str, output: Path, fmt: str, option_tokens: list[str], settings: Settings, raw_cfg: dict) -> None:
+def convert_one(source: str, output: Path, fmt: str, option_tokens: list[str], settings: Settings, raw_cfg: dict, *, auto_name: bool = False) -> None:
     src = engine.format_of(source)
     constraints = {"backend": settings.backend, "intent": settings.intent, "allow_cross_domain": settings.cross_domain, "raw_config": raw_cfg}
     wanted = flags_of(option_tokens)
@@ -401,6 +421,16 @@ def convert_one(source: str, output: Path, fmt: str, option_tokens: list[str], s
         fail(f"File not found: {source}", json_out=settings.json)
     _ensure_ready(plan, settings)
 
+    if auto_name and is_url(source):
+        try:
+            if settings.silent:
+                output = named_by_title(source, output, plan.path)
+            else:
+                with err_console.status("Looking at the link…"):
+                    output = named_by_title(source, output, plan.path)
+        except InputProblem as exc:
+            fail(str(exc), json_out=settings.json)
+        plan.output_path = output
     replaced = output.exists()
     download: Optional[Path] = None
     if plan.is_remote_file:
@@ -417,7 +447,7 @@ def convert_one(source: str, output: Path, fmt: str, option_tokens: list[str], s
         raise typer.Exit(0 if report.success else 1)
     if not report.success:
         step = f" ({report.failed_step})" if report.failed_step and len(plan.path) > 1 else ""
-        err_console.print(f"[error]✗[/error] Could not convert {escape(Path(source).name)} to {fmt}{step}.")
+        err_console.print(f"[error]✗[/error] Could not convert {escape(source if is_url(source) else Path(source).name)} to {fmt}{step}.")
         err_console.print(f"  {escape(report.error or 'Unknown error')}")
         if settings.debug:
             for c in report.commands:
@@ -505,6 +535,10 @@ def run(tokens: list[str], settings: Settings) -> None:
     if not names:
         fail("Which file should be converted?", hint="Example: morph report.docx pdf", json_out=settings.json)
 
+    # `morph talk.mov to mp4` reads naturally, so the word in between is allowed.
+    if len(names) > 2 and names[-2].lower() in ("to", "into", "as") and not Path(names[-2]).exists():
+        del names[-2]
+
     target = settings.to
     if target is None and settings.out is not None and len(names) >= 1 and settings.out.suffix and not settings.out.is_dir():
         if not (len(names) > 1 and _is_format(names[-1])):
@@ -532,7 +566,8 @@ def run(tokens: list[str], settings: Settings) -> None:
         if len(files) > 1 or Path(names[0]).is_dir():
             convert_many(files, fmt, option_tokens, settings, raw_cfg)
         else:
-            convert_one(files[0], _default_output(files[0], fmt, settings.out), fmt, option_tokens, settings, raw_cfg)
+            convert_one(files[0], _default_output(files[0], fmt, settings.out), fmt, option_tokens, settings, raw_cfg,
+                        auto_name=settings.out is None or settings.out.is_dir() or not settings.out.suffix)
         return
 
     output = Path(target).expanduser()

@@ -113,7 +113,7 @@ _RECOMMENDED: dict[str, tuple[str, ...]] = {
     "font": ("woff2", "ttf", "otf", "woff", "png"),
     "archive": ("zip", "7z", "tar.gz"),
     "code": ("pdf", "html", "md", "docx", "ipynb"),
-    "web": ("md", "pdf", "html", "docx", "txt"),
+    "web": ("md", "pdf", "docx", "mp4", "mp3", "srt"),
 }
 _RECOMMENDED_FOR: dict[str, tuple[str, ...]] = {
     "pdf": ("docx", "txt", "md", "png", "xlsx", "html"),
@@ -146,6 +146,9 @@ def recommended_targets(src: str, reachable: Iterable[str], limit: int = 6) -> l
     available = set(reachable)
     wanted = _RECOMMENDED_FOR.get(src) or _RECOMMENDED.get(kind_of(src), ("pdf", "txt", "zip"))
     return [f for f in wanted if f in available and f != src][:limit]
+
+
+MEDIA_LINK_TARGETS = ("mp4", "mp3", "srt", "gif", "wav")
 
 
 def group_targets(targets: Iterable[str]) -> list[tuple[str, str, list[str]]]:

@@ -22,7 +22,7 @@ from . import converters  # noqa: F401
 from . import batch as batch_mod
 from . import combine as combine_mod
 from . import deps, engine
-from .cli_convert import _default_output, file_facts, is_url
+from .cli_convert import _default_output, file_facts, is_url, named_by_title, suggested_targets
 from .formats import describe, group_targets, output_suffix, recommended_targets
 from .registry import ConverterSpec, OptionSpec, registry
 from .ui_helpers import fmt_size, quality_label, tool_name, tools_used
@@ -144,7 +144,7 @@ class Selection:
             found[self.src] = Target(self.src, f"{describe(self.src)} (compress or edit)", 1, [])
         useful = {f: t for f, t in found.items() if t.files * 2 >= len(self.files)}
         ready = {f for f, t in useful.items() if not t.missing}
-        best = recommended_targets(self.src, ready)
+        best = suggested_targets(self.files[0], self.src, ready) if self.single else recommended_targets(self.src, ready)
         groups = [("Suggested", [useful[f] for f in best])] if best else []
         for _kind, title, formats in group_targets(useful):
             groups.append((title, [useful[f] for f in sorted(formats, key=lambda f: bool(useful[f].missing))]))
@@ -228,6 +228,10 @@ def _run_single(source: str, fmt: str, output: Path, route: Optional[list[Conver
         raise ValueError(f"There is no useful way to turn this into {fmt}.")
     if plan.missing:
         raise ValueError(f"Install {', '.join(map(tool_name, plan.missing))} first (see the Tools tab).")
+
+    if is_url(source) and output == _default_output(source, fmt, Path.cwd()).absolute():
+        on_update(Update(None, "Looking at the link"))
+        plan.output_path = output = named_by_title(source, output, plan.path)
 
     def on_event(ev: engine.EngineEvent) -> None:
         if ev.spec is None:

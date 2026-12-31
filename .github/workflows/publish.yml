@@ -98,6 +98,15 @@ jobs:
           "$exe" b.png pdf
           echo '{"cells":[{"cell_type":"markdown","metadata":{},"source":["# Hi"]}],"metadata":{},"nbformat":4,"nbformat_minor":4}' > n.ipynb
           "$exe" n.ipynb html
+          mkdir -p site/talk   # a video page served locally, to prove that yt-dlp is inside
+          echo '<title>Talk</title><video src="/clip.mp4"><track kind="subtitles" srclang="en" src="/s.vtt"></video>' > site/talk/index.html
+          printf 'WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHello\n' > site/s.vtt
+          echo x > site/clip.mp4
+          python -m http.server 8765 --bind 127.0.0.1 --directory site & server=$!
+          sleep 3
+          "$exe" http://127.0.0.1:8765/talk/ talk.srt
+          kill $server
+          grep -q Hello talk.srt
           grep -q 01234 a.json
           test -s a.parquet && test -s b.webp && test -s b.svg && test -s b.pdf && test -s n.html
 

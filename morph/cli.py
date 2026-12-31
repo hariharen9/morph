@@ -43,8 +43,6 @@ from .registry import registry
 from .ui_helpers import quality_label
 
 _FAMILY_ORDER = ["document", "ebook", "data", "image", "ocr", "audio", "video", "subtitle", "3d_model", "font", "archive", "web"]
-_MEDIA_EXTS = {"mp4", "mkv", "mov", "webm", "avi", "flv", "wmv", "mpeg", "mp3", "wav", "flac", "ogg", "aac", "m4a", "opus", "wma"}
-_VIDEO_SITE_HINTS = ("youtube.com/", "youtu.be/", "vimeo.com/", "twitter.com/", "x.com/", "tiktok.com/", "soundcloud.com/", "twitch.tv/")
 
 
 def _get_version() -> str:
@@ -92,6 +90,7 @@ app = typer.Typer(
   morph scan.jpg notes.docx all.pdf  [dim]several files combined into one[/dim]
   morph video.mp4                    [dim]see what a file can become, then choose[/dim]
   morph https://example.com md       [dim]a web page[/dim]
+  morph https://youtu.be/... mp4     [dim]a video; or mp3 for its sound, srt for its subtitles[/dim]
 
 [bold]Options[/bold]
   --explain        [dim]show how it would be done, and the alternatives[/dim]
@@ -135,10 +134,6 @@ def load_config() -> dict[str, Any]:
             else:
                 out[k] = v
     return out
-
-
-def _fmt_of(path: str | Path) -> str:
-    return engine.format_of(path)
 
 
 def _download_with_ytdlp(
@@ -233,16 +228,6 @@ def _download_with_ytdlp(
     return final
 
 
-def _is_media_url(url: str, dst_fmt: Optional[str] = None, audio: bool = False) -> bool:
-    low = url.lower()
-    if not low.startswith(("http://", "https://")):
-        return False
-    if audio or any(hint in low for hint in _VIDEO_SITE_HINTS):
-        return True
-    # A direct link to a media file is simply downloaded; anything else needs yt-dlp.
-    return bool(dst_fmt in _MEDIA_EXTS and engine.format_of(url) == "url")
-
-
 # ── config ────────────────────────────────────────────────────────────────────
 
 @app.command("config", help="Generate, inspect, or locate ~/.morphrc scoped configuration.")
@@ -309,24 +294,11 @@ def run_cmd(
     tokens = list(tokens or [])
 
     links = [t for t in tokens if cli_convert.is_url(t)]
-    if links and (audio or _is_media_url(links[0], _fmt_of(tokens[-1]) if len(tokens) > 1 else None)):
-        rest = [t for t in tokens if t != links[0] and not t.startswith("-")]
-        wanted = to or (rest[-1] if rest else None)
-        target = Path(wanted) if wanted and Path(wanted).suffix else (out if out and out.suffix else None)
-        only_sound = audio or (wanted is not None and normalize(wanted) in AUDIO_FORMATS)
-        if dry_run or explain:
-            plan = {"mode": "yt-dlp", "input": links[0], "output": str(target) if target else "auto", "audio": only_sound}
-            _emit_json(plan) if json_out else console.print(f"Would download {links[0]} with yt-dlp.")
-            return
-        try:
-            final = _download_with_ytdlp(links[0], output_path=target, audio=only_sound, quality=quality_dl, quiet=quiet, json_out=json_out)
-        except Exception as exc:
-            fail(f"Download failed: {exc}", json_out=json_out)
-        if json_out:
-            _emit_json({"success": True, "outputs": [str(final)]})
-        elif not quiet:
-            console.print(f"[success]✓[/success] [bold]{final}[/bold]")
-        return
+    if links and quality_dl != "best":
+        tokens += ["--max-height", quality_dl]
+    if links and audio and not any(normalize(t.rsplit(".", 1)[-1]) in AUDIO_FORMATS for t in [*tokens, to or "", str(out or "")] if t not in links):
+        to = "mp3"
+        tokens = links + [t for t in tokens if t.startswith("-")]
 
     cli_convert.run([*tokens, *(["--js"] if js else [])], cli_convert.Settings(
         out=out, to=to, backend=backend, intent=intent, cross_domain=not no_cross_domain, if_exists=if_exists,

@@ -60,6 +60,7 @@ _BACKEND_NAMES = {
     "weasyprint": "WeasyPrint", "latex": "LaTeX", "tex": "LaTeX", "browser": "Chrome or Edge", "ffmpeg": "FFmpeg", "tesseract": "Tesseract OCR",
     "whisper": "Whisper", "system-voice": "the system voice", "blender": "Blender", "calibre": "calibre", "native": "morph", "pillow": "Pillow",
     "pymupdf": "MuPDF", "pdf2docx": "pdf2docx", "excel": "morph", "excel-styled": "morph", "img2pdf": "morph", "cairosvg": "Cairo",
+    "yt-dlp": "yt-dlp", "yt_dlp": "yt-dlp",
     "soffice": "LibreOffice", "ebook-convert": "calibre", "gtk3": "GTK (for WeasyPrint)", "jupyter": "Jupyter", "nbconvert": "nbconvert",
 }
 
