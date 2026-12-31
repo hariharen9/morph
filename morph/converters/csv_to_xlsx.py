@@ -48,6 +48,16 @@ def _detect_delimiter(path: Path, encoding: str) -> str:
         return ","
 
 
+# Digit strings such as ZIP codes or IDs, where a numeric cast drops the leading zero.
+_LEADING_ZERO = re.compile(r"[+-]?0\d+(\.\d+)?")
+
+
+def _keep_unparsed(original: pd.Series, parsed: pd.Series) -> pd.Series:
+    """Return `parsed`, restoring the original text of any cell that did not parse."""
+    lost = original.notna() & parsed.isna()
+    return parsed.astype(object).where(~lost, original) if lost.any() else parsed
+
+
 def _infer_types(
     df: pd.DataFrame,
     date_input_fmt: Optional[str] = None,
@@ -55,7 +65,8 @@ def _infer_types(
 ) -> pd.DataFrame:
     """Coerce every column to the tightest appropriate type:
     bool -> bool (0/1 only when bool_ints=True), numeric -> float/int,
-    datetime -> datetime, else str."""
+    datetime -> datetime, else str. Cells that don't fit the column's type keep
+    their original text."""
     bool_map: dict[str, bool] = {
         "true": True, "false": False,
         "yes": True,  "no": False,
@@ -76,9 +87,13 @@ def _infer_types(
             )
             continue
 
+        has_leading_zeros = bool(lower.str.fullmatch(_LEADING_ZERO).any())
+        if has_leading_zeros and not date_input_fmt:
+            continue
+
         num: pd.Series = pd.to_numeric(series, errors="coerce")  # type: ignore[assignment]
-        if num.notna().sum() / max(len(series), 1) >= 0.9:
-            df[col] = num
+        if not has_leading_zeros and num.notna().sum() / max(len(series), 1) >= 0.9:
+            df[col] = _keep_unparsed(series, num)
             continue
 
         try:
@@ -89,7 +104,7 @@ def _infer_types(
             else:
                 dt = pd.to_datetime(series, format="mixed", errors="coerce")  # type: ignore[assignment]
             if dt.notna().sum() / max(len(series), 1) >= 0.8:
-                df[col] = dt
+                df[col] = _keep_unparsed(series, dt)
                 continue
         except Exception:
             pass

@@ -6,11 +6,14 @@ rendering (png) with automatic bounding-box camera framing.
 
 from __future__ import annotations
 
+import base64
 import importlib.util
 import json
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+from urllib.parse import unquote
 
 from ..context import record_command
 from ..registry import ConversionResult, register
@@ -45,8 +48,10 @@ def export_model(path, ext):
         bpy.ops.wm.stl_export(filepath=path)
     elif ext == 'fbx':
         bpy.ops.export_scene.fbx(filepath=path)
-    elif ext in ('gltf', 'glb'):
-        bpy.ops.export_scene.gltf(filepath=path)
+    elif ext == 'gltf':
+        bpy.ops.export_scene.gltf(filepath=path, export_format='GLTF_SEPARATE')
+    elif ext == 'glb':
+        bpy.ops.export_scene.gltf(filepath=path, export_format='GLB')
     else:
         raise ValueError(f"Unsupported 3D export format: {ext}")
 
@@ -115,8 +120,25 @@ def _run_bpy(payload: dict) -> None:
         )
 
 
-def _3d_to_3d(input_path: Path, output_path: Path, **kwargs) -> ConversionResult:
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+def _embed_gltf_resources(gltf_path: Path, output_path: Path) -> None:
+    """Write `gltf_path` to `output_path` with its side files inlined as data URIs.
+
+    Blender writes .gltf buffers and textures as separate files. Inlining them
+    gives one self-contained file that can be moved, renamed or undone safely.
+    """
+    data = json.loads(gltf_path.read_text(encoding="utf-8"))
+    for key, default_mime in (("buffers", "application/octet-stream"), ("images", "image/png")):
+        for item in data.get(key, []):
+            uri = item.get("uri")
+            if not uri or uri.startswith("data:"):
+                continue
+            raw = (gltf_path.parent / unquote(uri)).read_bytes()
+            mime = item.get("mimeType", default_mime)
+            item["uri"] = f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+    output_path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def _export_model(input_path: Path, output_path: Path) -> None:
     _run_bpy({
         "mode": "convert",
         "input_path": str(input_path.resolve()),
@@ -124,6 +146,17 @@ def _3d_to_3d(input_path: Path, output_path: Path, **kwargs) -> ConversionResult
         "src_ext": input_path.suffix.lower().lstrip("."),
         "dst_ext": output_path.suffix.lower().lstrip("."),
     })
+
+
+def _3d_to_3d(input_path: Path, output_path: Path, **kwargs) -> ConversionResult:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if output_path.suffix.lower() == ".gltf":
+        with tempfile.TemporaryDirectory(prefix="morph_gltf_") as tmp:
+            exported = Path(tmp) / "scene.gltf"
+            _export_model(input_path, exported)
+            _embed_gltf_resources(exported, output_path)
+    else:
+        _export_model(input_path, output_path)
     return ConversionResult(output=output_path)
 
 

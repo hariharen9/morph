@@ -528,11 +528,12 @@ def execute_plan(
                             if msg not in all_warnings:
                                 all_warnings.append(msg)
                                 emit(EngineEvent(kind="hop_warning", message=msg, hop_index=i, hop_total=total_hops, spec=spec))
-                        else:
-                            # Defensive fallback
-                            if atomic_tmp.exists():
-                                os.replace(str(atomic_tmp), str(output_path))
+                        elif atomic_tmp.exists():
+                            os.replace(str(atomic_tmp), str(output_path))
                             final_outputs = [output_path]
+                        else:
+                            failed_step = step_label
+                            raise RuntimeError(f"{spec.backend} reported success but wrote no output file.")
                     else:
                         final_outputs = list(res.outputs) if res.outputs else [res.output]
                     produced_outputs = final_outputs
