@@ -3,6 +3,22 @@ from pathlib import Path
 import pytest
 
 
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+@pytest.mark.parametrize("target", ["yaml", "toml", "csv"])
+def test_json_accepts_optional_bom(tmp_path, monkeypatch, encoding, target):
+    from morph.converters import tabular
+
+    # A BOM is not a syntax error, so the lenient fallback must not be needed.
+    monkeypatch.setattr(tabular, "record_warning", pytest.fail)
+    source = tmp_path / "source.json"
+    source.write_text('[{"city": "Zürich"}]' if target == "csv" else '{"city": "Zürich"}', encoding=encoding)
+    output = tmp_path / f"result.{target}"
+    tabular.convert_table(source, output, src="json", dst=target)
+
+    text = output.read_text(encoding="utf-8-sig")
+    assert text.split() == {"yaml": ["city:", "Zürich"], "toml": ["city", "=", '"Zürich"'], "csv": ["city", "Zürich"]}[target]
+
+
 def test_csv_to_parquet(dummy_files):
     import pandas as pd
     from morph.converters.tabular import convert_table
