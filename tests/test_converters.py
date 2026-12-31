@@ -4,6 +4,18 @@ import pytest
 
 
 
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_json_to_yaml_accepts_optional_bom(tmp_path, encoding):
+    import yaml
+    from morph.converters.json_yaml import json_to_yaml
+
+    source = tmp_path / "source.json"
+    source.write_text('{"city": "Zürich"}', encoding=encoding)
+    output = tmp_path / "result.yaml"
+    json_to_yaml(source, output)
+    assert yaml.safe_load(output.read_text(encoding="utf-8")) == {"city": "Zürich"}
+
+
 def test_pandas_native_conversion(dummy_files):
     # Actually test csv -> parquet
     # PyArrow and pandas are installed, so this will work natively

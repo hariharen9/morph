@@ -42,7 +42,7 @@ def toml_to_json(input_path: Path, output_path: Path, **_options) -> ConversionR
           description="json -> toml")
 def json_to_toml(input_path: Path, output_path: Path, **_options) -> ConversionResult:
     tomlkit = _require_tomlkit()
-    data = json.loads(input_path.read_text(encoding="utf-8"))
+    data = json.loads(input_path.read_text(encoding="utf-8-sig"))
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(tomlkit.dumps(data), encoding="utf-8")
     return ConversionResult(output=output_path)

@@ -21,7 +21,7 @@ def csv_to_json(input_path: Path, output_path: Path, **options) -> ConversionRes
 
 @register("json", "csv", backend="native", family="data", description="json (list of records) → csv", lossy=True)
 def json_to_csv(input_path: Path, output_path: Path, **options) -> ConversionResult:
-    data = json.loads(input_path.read_text(encoding="utf-8"))
+    data = json.loads(input_path.read_text(encoding="utf-8-sig"))
     df = pd.json_normalize(data)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(output_path, index=False)
