@@ -103,7 +103,8 @@ jobs:
           printf 'WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHello\n' > site/s.vtt
           echo x > site/clip.mp4
           python -m http.server 8765 --bind 127.0.0.1 --directory site & server=$!
-          sleep 3
+          # macOS can take half a minute before Python's server answers.
+          for _ in $(seq 60); do curl -sf -m 2 -o /dev/null http://127.0.0.1:8765/talk/ && break; sleep 1; done
           "$exe" http://127.0.0.1:8765/talk/ talk.srt
           kill $server
           grep -q Hello talk.srt
