@@ -1,48 +1,29 @@
 """
-converters/notebooks.py — Jupyter notebook export via nbconvert.
+converters/notebooks.py — Jupyter notebooks, via nbconvert.
 
-Replaces the pandoc-generated ipynb → * edges from documents.py with proper
-nbconvert-backed ones. nbconvert is the canonical tool for notebook export:
-it renders real cell outputs, embedded images, and execution results.
-
-Since this module is auto-imported alphabetically after documents.py (n > d),
-its register() calls overwrite the pandoc edges for the same (src, dst) pairs.
-
-Supported output formats:
-  html      — full notebook rendering with outputs, plots, widgets
-  pdf       — via LaTeX (requires xelatex/pdflatex on PATH)
-  py        — Python script, stripped of markdown/output cells
-  md        — Markdown with cell outputs as code blocks
-  rst       — reStructuredText
-  latex     — LaTeX source
-  slides    — Reveal.js HTML slideshow (markdown cells → slides)
-  asciidoc  — AsciiDoc
-
-Requires: nbconvert  (pip install nbconvert)
-PDF additionally requires a LaTeX engine on PATH (xelatex recommended).
+nbconvert keeps cell outputs and plots, so it is preferred over pandoc for the
+formats it supports. PDF goes through its HTML, which needs no LaTeX.
 """
 
 from __future__ import annotations
 
+import json
 import shutil
-import subprocess
-import sys
 import tempfile
 from pathlib import Path
 from typing import Optional
 
-from ..context import record_command, record_warning
+from ..proc import run_worker
 from ..registry import ConversionResult, OptionSpec, register
 
 # nbconvert --to token -> (morph dst format, output file extension, lossy)
 _EXPORTERS: dict[str, tuple[str, str, bool]] = {
     "html":      ("html",     "html",  False),
-    "pdf":       ("pdf",      "pdf",   True),
     "script":    ("py",       "py",    True),   # strips markdown/output cells
     "markdown":  ("md",       "md",    True),
     "rst":       ("rst",      "rst",   True),
     "latex":     ("latex",    "tex",   False),
-    "slides":    ("slides",   "html",  True),
+    "slides":    ("slides",   "html",  False),
     "asciidoc":  ("asciidoc", "adoc",  True),
 }
 
@@ -68,18 +49,6 @@ _TEMPLATE_OPT = OptionSpec(
 _OPTIONS = [_EXECUTE_OPT, _TIMEOUT_OPT, _KERNEL_OPT, _TEMPLATE_OPT]
 
 
-def _require_nbconvert() -> None:
-    if not shutil.which("jupyter") and not shutil.which("nbconvert"):
-        try:
-            import nbconvert  # noqa: F401
-        except ImportError:
-            raise RuntimeError(
-                "nbconvert is required for notebook export.\n"
-                "Install it with: pip install nbconvert\n"
-                "For PDF export also install a LaTeX engine (e.g. xelatex)."
-            )
-
-
 def _nbconvert(
     input_path: Path,
     output_path: Path,
@@ -92,55 +61,32 @@ def _nbconvert(
     template: Optional[str] = None,
     **_options,
 ) -> ConversionResult:
-    _require_nbconvert()
     output_path.parent.mkdir(parents=True, exist_ok=True)
-
     with tempfile.TemporaryDirectory() as tmpdir:
-        base_cmd = ["jupyter", "nbconvert"] if shutil.which("jupyter") else [sys.executable, "-m", "nbconvert"]
-        cmd = [
-            *base_cmd,
-            "--to", nbconvert_to,
-            "--output-dir", tmpdir,
-        ]
-
+        # nbconvert insists on the .ipynb suffix and names its output after the input.
+        source = Path(tmpdir) / f"{output_path.stem}.ipynb"
+        notebook = json.loads(input_path.read_text(encoding="utf-8"))
+        # Without a language nbconvert cannot tell how to write comments.
+        notebook.setdefault("metadata", {}).setdefault("language_info", {"name": "python", "file_extension": ".py"})
+        source.write_text(json.dumps(notebook), encoding="utf-8")
+        argv = ["--to", nbconvert_to, "--output-dir", tmpdir, "--log-level", "ERROR"]
+        if nbconvert_to == "html":
+            argv.append("--HTMLExporter.embed_images=True")
         if execute:
-            cmd += ["--execute", "--ExecutePreprocessor.timeout", str(timeout)]
+            argv += ["--execute", f"--ExecutePreprocessor.timeout={timeout}"]
             if kernel:
-                cmd += ["--ExecutePreprocessor.kernel_name", kernel]
-
+                argv.append(f"--ExecutePreprocessor.kernel_name={kernel}")
         if template:
-            cmd += ["--template", template]
-
-        cmd.append(str(input_path))
-        record_command(cmd)
-        if not shutil.which("jupyter"):
-            record_warning("Using 'python -m nbconvert' fallback (jupyter binary not on PATH).")
-
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=max(timeout + 60, 180))
-        if result.returncode != 0:
-            raise RuntimeError(
-                f"nbconvert failed:\n{result.stderr.strip() or result.stdout.strip()}"
-            )
-
-        # nbconvert names the output after the notebook stem
-        produced_stem = input_path.stem
-        # slides export also uses html extension
-        produced = Path(tmpdir) / f"{produced_stem}.{out_ext}"
-
-        if not produced.exists():
-            candidates = list(Path(tmpdir).glob(f"*.{out_ext}"))
-            if not candidates:
-                # last resort: any file in tmpdir
-                candidates = [f for f in Path(tmpdir).iterdir() if f.is_file()]
-            if not candidates:
-                raise RuntimeError(
-                    f"nbconvert ran successfully but produced no .{out_ext} file.\n"
-                    f"tmpdir contents: {list(Path(tmpdir).iterdir())}"
-                )
-            produced = candidates[0]
-
-        shutil.copy2(str(produced), str(output_path))
-
+            argv += ["--template", template]
+        run_worker("nbconvert", {"input": str(input_path), "output": str(output_path), "argv": [*argv, str(source)]},
+                   timeout=max(timeout + 60, 180))
+        # Notebooks that do not name their language come out as .txt
+        produced = sorted((p for p in Path(tmpdir).iterdir() if p.is_file() and p != source), key=lambda p: p.suffix != f".{out_ext}")
+        if not produced:
+            raise RuntimeError(f"nbconvert produced no .{out_ext} file")
+        shutil.copy2(produced[0], output_path)
+        for side in Path(tmpdir).glob("*_files"):
+            shutil.copytree(side, output_path.parent / side.name, dirs_exist_ok=True)
     return ConversionResult(output=output_path)
 
 
@@ -156,8 +102,6 @@ def _make_converter(nbconvert_to: str, out_ext: str):
 
 
 # ── registration ──────────────────────────────────────────────────────────
-# These deliberately overwrite the weaker pandoc-backed edges that documents.py
-# registered for the same (ipynb, dst) pairs.
 
 for _nbfmt, (_morph_dst, _ext, _lossy) in _EXPORTERS.items():
     register(
@@ -169,5 +113,6 @@ for _nbfmt, (_morph_dst, _ext, _lossy) in _EXPORTERS.items():
         lossy=_lossy,
         options=_OPTIONS,
         priority=25,
-        lossiness="structural_loss" if _lossy else "lossless",
+        lossiness="metadata_loss" if _lossy else "lossless",
+        terminal=_morph_dst == "slides",
     )(_make_converter(_nbfmt, _ext))

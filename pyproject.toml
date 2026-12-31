@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "morphconv"
 version = "1.1.1"
-description = "morph — convert anything to anything, from the CLI"
+description = "morph — convert almost any file to another format, from the terminal or a window"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
@@ -50,10 +50,17 @@ dependencies = [
     "weasyprint>=62.0",
     "customtkinter>=5.2.2",
     "tkinterdnd2>=0.4.2",
+    "python-docx>=1.1.0",
+    "python-pptx>=0.6.23",
+    "beautifulsoup4>=4.12.0",
+    "mistune>=3.0.0",
+    "pygments>=2.17.0",
+    "numpy>=1.26.0",
+    "trimesh>=4.0.0",
 ]
 
 [project.scripts]
-morph = "morph.cli:app"
+morph = "morph.cli:entry"
 
 [project.optional-dependencies]
 dev = [
@@ -67,8 +74,11 @@ web = [
     "crawl4ai>=0.4.0",
     "playwright>=1.40.0",
 ]
+speech = [
+    "faster-whisper>=1.0.0",
+]
 all = [
-    "morphconv[3d,web]",
+    "morphconv[3d,web,speech]",
 ]
 
 [tool.setuptools.packages.find]

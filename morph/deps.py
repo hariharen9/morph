@@ -13,8 +13,11 @@ Design rules:
 
 from __future__ import annotations
 
+import contextlib
 import ctypes.util
+import functools
 import importlib.util
+import io
 import os
 import platform
 import shutil
@@ -168,6 +171,8 @@ def _refresh_windows_path() -> None:
 
 def find_binary(binary: str) -> Optional[str]:
     global _path_refreshed
+    if os.path.isabs(binary):
+        return binary if os.path.exists(binary) else None
     found = shutil.which(binary)
     if found:
         return found
@@ -176,6 +181,113 @@ def find_binary(binary: str) -> Optional[str]:
         _path_refreshed = True
         return shutil.which(binary)
     return None
+
+
+@functools.lru_cache(maxsize=None)
+def _module_present(module: str) -> bool:
+    try:
+        return importlib.util.find_spec(module) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+@functools.lru_cache(maxsize=None)
+def ms_office_apps() -> frozenset[str]:
+    """Which of Word / Excel / PowerPoint are installed (Windows only)."""
+    if platform.system() != "Windows":
+        return frozenset()
+    import winreg
+
+    found = set()
+    for app in ("Word", "Excel", "PowerPoint"):
+        try:
+            winreg.CloseKey(winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, rf"{app}.Application\CLSID"))
+            found.add(app)
+        except OSError:
+            pass
+    return frozenset(found)
+
+
+@functools.lru_cache(maxsize=None)
+def speech_engine() -> Optional[str]:
+    """Offline text-to-speech engine available on this machine, if any."""
+    system = platform.system()
+    if system == "Windows":
+        return "sapi" if shutil.which("powershell") else None
+    if system == "Darwin":
+        return "say" if shutil.which("say") else None
+    return next((e for e in ("espeak-ng", "espeak") if shutil.which(e)), None)
+
+
+@functools.lru_cache(maxsize=None)
+def browser_path() -> Optional[str]:
+    """A Chromium-based browser that can print and screenshot pages headlessly."""
+    for name in ("chrome", "google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "msedge", "microsoft-edge"):
+        found = shutil.which(name)
+        if found:
+            return found
+    roots = [os.environ.get(v, "") for v in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")]
+    candidates = [os.path.join(r, *sub) for r in roots if r for sub in (
+        ("Google", "Chrome", "Application", "chrome.exe"), ("Microsoft", "Edge", "Application", "msedge.exe"),
+        ("Chromium", "Application", "chrome.exe"))]
+    candidates += ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                   "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"]
+    return next((c for c in candidates if os.path.exists(c)), None)
+
+
+@functools.lru_cache(maxsize=None)
+def pandoc_formats(direction: str) -> frozenset[str]:
+    """Formats this pandoc can read ('input') or write ('output')."""
+    exe = find_binary("pandoc")
+    if not exe:
+        return frozenset()
+    try:
+        out = subprocess.run([exe, f"--list-{direction}-formats"], capture_output=True, text=True, timeout=15)
+        return frozenset(out.stdout.split())
+    except (OSError, subprocess.TimeoutExpired):
+        return frozenset()
+
+
+@functools.lru_cache(maxsize=None)
+def latex_engine() -> Optional[str]:
+    return next((e for e in ("xelatex", "lualatex", "pdflatex", "tectonic") if find_binary(e)), None)
+
+
+@functools.lru_cache(maxsize=None)
+def _installed_cached(binary: str) -> bool:
+    return is_installed(binary)
+
+
+def edge_available(spec) -> bool:
+    """Can this converter run right now, with nothing more to install?"""
+    if spec.requires_binary and not _installed_cached(spec.requires_binary):
+        return False
+    if spec.requires_module and not _module_present(spec.requires_module):
+        return False
+    return spec.available is None or bool(spec.available())
+
+
+def missing_requirements(path) -> list[str]:
+    """Human-readable things to install before `path` can run."""
+    out: list[str] = []
+    for spec in path:
+        if spec.requires_binary and not _installed_cached(spec.requires_binary):
+            out.append(spec.requires_binary)
+        if spec.requires_module and not _module_present(spec.requires_module):
+            out.append(f"pip install {_PIP_NAMES.get(spec.requires_module, spec.requires_module)}")
+    return list(dict.fromkeys(out))
+
+
+def refresh() -> None:
+    """Forget cached tool detection, e.g. after installing something."""
+    global _path_refreshed
+    _path_refreshed = False
+    for fn in (_module_present, ms_office_apps, speech_engine, browser_path, pandoc_formats, latex_engine, _installed_cached):
+        fn.cache_clear()
+    importlib.invalidate_caches()
+
+
+_PIP_NAMES = {"bpy": "morphconv[3d]", "faster_whisper": "morphconv[speech]", "crawl4ai": "morphconv[web]"}
 
 
 def is_installed(binary: str) -> bool:
@@ -213,7 +325,8 @@ def _check_gtk3() -> DependencyStatus:
             installed = True
             note = f"found {lib}"
         else:
-            import weasyprint  # noqa: F401
+            with contextlib.redirect_stdout(io.StringIO()):
+                import weasyprint  # noqa: F401
             installed = True
             note = "weasyprint import succeeded"
     except Exception as exc:
@@ -328,6 +441,9 @@ def ensure(binary: str, console: Optional[Console] = None, *, assume_yes: bool =
         title="Missing dependency", border_style="yellow",
     ))
 
+    if not assume_yes and not sys.stdin.isatty():
+        console.print("[muted]Run that yourself, or repeat the command with -y.[/muted]")
+        return False
     if not assume_yes and not Confirm.ask("Run this now?", default=True):
         console.print(f"[muted]Skipped. Install it yourself with:[/muted] {status.install_cmd}")
         return False
@@ -346,6 +462,7 @@ def ensure(binary: str, console: Optional[Console] = None, *, assume_yes: bool =
     if not is_installed(binary):
         _refresh_windows_path()
 
+    refresh()
     if is_installed(binary):
         console.print(f"[success]✓ {binary} installed successfully[/success]")
         return True
@@ -356,6 +473,18 @@ def ensure(binary: str, console: Optional[Console] = None, *, assume_yes: bool =
 
 def ensure_all(binaries: list[str], console: Optional[Console] = None, *, assume_yes: bool = False) -> bool:
     return all(ensure(b, console, assume_yes=assume_yes) for b in binaries)
+
+
+# What each optional tool adds, for `morph doctor` and the UI tool panels.
+UNLOCKS = {
+    "ffmpeg": "all audio and video conversions",
+    "pandoc": "high-quality conversion between document formats",
+    "tesseract": "reading text from images and scans (OCR)",
+    "soffice": "exact PDF rendering of Office files, plus doc/ppt/odp",
+    "ebook-convert": "writing Kindle formats (mobi, azw3)",
+    "gtk3": "well-designed PDFs from web pages and documents",
+    "jupyter": "Jupyter notebook export",
+}
 
 
 def doctor_report(binaries: Optional[list[str]] = None) -> dict:
@@ -388,7 +517,11 @@ def doctor_report(binaries: Optional[list[str]] = None) -> dict:
         ("trafilatura", "trafilatura"),
         ("markdownify", "markdownify"),
         ("yt-dlp", "yt_dlp"),
-        ("bpy (3D optional)", "bpy"),
+        ("python-docx", "docx"),
+        ("python-pptx", "pptx"),
+        ("trimesh (3D)", "trimesh"),
+        ("bpy (Blender, optional)", "bpy"),
+        ("faster-whisper (speech to text, optional)", "faster_whisper"),
         ("crawl4ai (web optional)", "crawl4ai"),
     ]
     python_caps: list[dict] = []
@@ -397,7 +530,8 @@ def doctor_report(binaries: Optional[list[str]] = None) -> dict:
         note = ""
         if ok and mod in ("weasyprint", "cairosvg", "pyzbar"):
             try:
-                __import__(mod)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    __import__(mod)
             except Exception as exc:
                 ok = False
                 note = str(exc).splitlines()[0][:100]
@@ -410,6 +544,9 @@ def doctor_report(binaries: Optional[list[str]] = None) -> dict:
         "platform": platform.platform(),
         "python": sys.version.split()[0],
         "package_manager": detect_package_manager(),
+        "ms_office": sorted(ms_office_apps()),
+        "speech_engine": speech_engine(),
+        "browser": browser_path(),
         "total_formats": len(registry.all_formats()),
         "total_primary_routes": len(registry._edges),
         "total_specs": len(registry.all_specs()),

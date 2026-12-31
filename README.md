@@ -14,11 +14,11 @@
 [![TUI: Textual](https://img.shields.io/badge/TUI-Textual-4B0082.svg)](https://textual.textualize.io/)
 
 ```bash
-morph report.docx report.pdf
-morph data.csv data.xlsx --table-style TableStyleMedium2 --header-bg 2E7D32
-morph logo.png logo.svg --mode spline
-morph batch '*.mp4' mp3 --workers 4
-morph pack '*.png' photos/ doc.pdf archive.zip
+morph report.docx pdf                      # just name the format
+morph data.csv data.xlsx --header-bg 2E7D32
+morph *.heic jpg                           # many files at once
+morph cover.png chapter.docx all.pdf       # many files into one
+morph talk.mp4 srt                         # subtitles from speech
 ```
 
 </div>
@@ -35,18 +35,16 @@ Whether you are rendering a 3D `.blend` file to a `.png`, scraping a Wikipedia a
 
 ## ✨ Features
 
-- **One Universal Verb.** `morph <input> <output>`. That's it. Omit the output, and `morph` acts as a wizard, presenting you with an interactive menu of all possible destination formats.
-- **Smart Multi-Edge Weighted Routing.** Multiple backends and intents can coexist cleanly (for example, `png → txt` supports both Tesseract **OCR** and `pyzbar` **QR/barcode** decoding; `html → pdf` supports both WeasyPrint and Pandoc). Cost-aware routing prefers direct, lossless, high-priority, same-domain routes, and lets you override with `--backend` or `--intent`.
-- **100% Route & Execution Transparency.** Pass `--explain` to inspect the exact chosen route, lossiness level, caveats, required tools, and alternate routes before running. Pass `--verbose` to stream the exact backend commands executed (`ffmpeg`, `pandoc`, etc.) and any fallback warnings. Pass `--json` on `run`, `batch`, `formats`, `deps`, `doctor`, or `history` for clean machine-readable output.
-- **Atomic Safe Writes & Safe Undo.** Single-file outputs write to a temp file and atomically replace on success — no corrupt 0-byte leftovers on failure. Multi-output conversions (like multi-sheet `xlsx → csv`) track *every* created file. Run `morph undo --dry-run` to preview, and `morph undo` safely protects source files and keeps outputs modified after conversion (unless `--include-modified`).
-- **Scoped Configuration (`~/.morphrc`).** Run `morph config` to generate a scoped config with `global`, `family`, `backend`, and `route` sections so options sharing names (`quality`, `fps`, `password`) never clobber each other. Inspect anytime with `morph config --show`.
-- **Runtime Health Doctor.** Run `morph doctor` to inspect every external tool's version/path, Python library capabilities, and routing graph invariants. Install missing tools explicitly with `morph deps install <tool>`.
-- **Output Verification & Collision Policies.** Use `--verify` for SHA-256 checksums and `--if-exists overwrite|skip|rename` to control collisions.
-- **Batch Processing Engine.** `morph batch '*.mp4' mp3` converts concurrently via the shared engine with pre-flight collision detection, per-route option parsing, live Rich progress, `-y` auto-confirm, `--verify`, `--json`, and `Ctrl+C` cancellation.
-- **Pack Command.** Run `morph pack *.png output.zip` (supports `--strip-top-level`, `--dry-run`, `--recursive`, and cross-drive Windows paths).
-- **Unified TUI & GUI.** Launch the keyboard-first Textual TUI (`morph`) or CustomTkinter GUI (`morph gui`) — both run on the same shared `morph/engine.py` with route/backend switchers, transparency logs, history/undo, inline validation, cancellation, and safe argv-based dependency installers.
-- **Transparent Remote Downloads.** Pass media URLs directly (`morph https://youtube.com/... video.mp4 --audio`) or use `morph -d <url>` for `yt-dlp`; pass article URLs to scrape via `trafilatura`/`markdownify` (or `--js` with `morphconv[web]`).
-- **Local-First & Private.** No cloud uploads. No API keys. Everything runs on your machine.
+- **One verb, forgiving syntax.** `morph <file> <format>` or `morph <input> <output>`. Options go anywhere. Misspelled files, formats and options get a suggestion, and an unknown option stops the run instead of being ignored. `morph report.docx` alone lists what the file can become, best choices first.
+- **Many files, or many into one.** `morph *.png webp` converts each file. `morph a.png b.docx c.csv all.pdf` combines them: PDFs, workbooks (`.xlsx`, one sheet per file), databases (`.sqlite`), slideshows (`.pptx`, `.mp4`, `.gif`), comics (`.cbz`) and archives.
+- **A second way when the first fails.** Most conversions have several backends. When one is missing or fails, `morph` tries the next and tells you. It never swaps in something of a different kind: a failed `avi → mp4` does not turn into a transcript.
+- **Refuses useless results.** A picture without text, a silent video or a document without tables gives a clear message, not an empty file.
+- **Uses what you have.** Microsoft Office (Windows) or LibreOffice for exact Office rendering, Chrome or Edge for web pages, Pandoc, FFmpeg, Tesseract, calibre and Blender. `morph doctor` shows what is installed and what each missing tool would add.
+- **Nothing is lost by accident.** Files are written completely or not at all. Overwritten files are backed up, and `morph undo` brings them back. Files you edited after converting are kept.
+- **Transparent.** `--explain` shows the route, its quality and the alternatives. `--verbose` shows the exact commands. `--json` works on `run`, `batch`, `formats`, `deps`, `doctor` and `history`.
+- **Your defaults.** `morph config` writes `~/.morphrc`, where options can be set globally or per family, backend or route.
+- **A terminal app and a desktop window.** `morph` opens the first, `morph gui` the second. Both take files, folders and web addresses, convert or combine, and can undo.
+- **Local and private.** No uploads, no API keys.
 
 ---
 
@@ -88,6 +86,7 @@ pip install -e .
 ```bash
 pip install -e ".[3d]"   # Installs bpy (Blender) for 3D conversions
 pip install -e ".[web]"  # Installs crawl4ai and playwright for heavy JS rendering
+pip install -e ".[speech]"  # Installs faster-whisper to turn speech into text and subtitles
 ```
 
 For domain-specific external binaries (e.g., `ffmpeg`, `pandoc`), you don't need to install these upfront — `morph` will intelligently prompt you to install them the first time they are needed.
@@ -129,12 +128,15 @@ morph undo
 ```
 
 ### 📊 Data Processing
-Switch between analytical formats effortlessly.
+Every data format converts to every other one. Values stay as they are: `01234` keeps its zero, and a word in a column of numbers stays a word.
 
 ```bash
-morph data.csv data.xlsx
-morph data.json data.yaml
-morph database.sqlite data.csv
+morph data.csv xlsx
+morph data.json yaml
+morph database.sqlite xlsx            # one sheet per table
+morph calendar.ics csv
+morph invoice.pdf xlsx                # tables inside a PDF
+morph jan.csv feb.csv mar.csv year.xlsx
 ```
 
 ### 📄 PDF & Document Utilities
@@ -156,7 +158,7 @@ morph --install-completion
 morph context-menu install
 morph context-menu uninstall
 ```
-The CustomTkinter GUI (`morph gui`) also supports native drag-and-drop across Convert, Batch, and Pack panels.
+The right-click entry opens the desktop window with that file loaded. You can also drop files and folders onto the window.
 
 ### 📄 Documents & Ebooks
 ```bash
@@ -190,7 +192,10 @@ Media manipulation with real-time progress bars parsed directly from ffmpeg.
 ```bash
 morph song.wav song.mp3 --bitrate 192k
 morph clip.mp4 clip.gif --fps 10 --width 480
-morph clip.mkv clip.mp3  # Extract audio
+morph clip.mkv mp3                 # extract the sound
+morph interview.mp3 txt            # transcribe (needs the speech extra)
+morph talk.mp4 srt                 # subtitles, from the video or from speech
+morph clip.mp4 gif --help          # the options of any conversion
 ```
 
 ### 🌐 Web & Remote Files
@@ -242,33 +247,21 @@ morph batch ./raw_footage/ mp3 --recursive --out-dir ./audio_only/ --mirror
 morph batch '*.flac' mp3 --skip-existing
 ```
 
-During batch conversions, `morph` displays a live status table:
-
-```text
-╭─ morph batch — 8 files → mp3 ─────────────────────────────────────╮
-│  Status          File                    Time      Size             │
-│  ✓ done          concert_01.flac         0:00:04   8.3MB → 4.1MB   │
-│  ✓ done          concert_02.flac         0:00:03   7.9MB → 3.8MB   │
-│  ▶ converting…   concert_03.flac         0:00:01                    │
-│  · waiting       concert_04.wav                                     │
-│                                                                      │
-│  Overall  ████████░░░░░░░░  2/8  [0:00:07]                          │
-╰──────────────────────────────────────────────────────────────────────╯
-```
+A progress line shows what is being converted. Files that fail are listed with the reason at the end, and the rest carry on.
 
 ---
 
 ## 🗂️ Supported Formats
 
 > - **Interactive visual map:** open [docs/formats-map.html](docs/formats-map.html) in any browser to explore routes, SVG hub graphs, the From × To heatmap matrix, alternate backends/intents, and copyable commands.
-> - **Full Markdown table:** see [FORMATS.md](FORMATS.md) (**109 formats, 859 total edges** incl. alternates).
+> - **Full Markdown table:** see [FORMATS.md](FORMATS.md) (**164 formats, 2,479 direct conversions**, plus everything reachable in several steps).
 
 ```mermaid
 flowchart LR
     URL["Web / Media URLs"] -->|"trafilatura / markdownify / crawl4ai"| DOC["Documents (md, html, docx, odt, rtf, latex, rst, ...)"]
     URL -->|"yt-dlp"| MEDIA["Audio & Video (mp3, wav, flac, mp4, mkv, ...)"]
-    OFFICE["Legacy Office (doc, xls, ppt)"] -->|"LibreOffice"| DOC
-    OFFICE -->|"LibreOffice"| DATA["Data (csv, xlsx, json, yaml, toml, parquet, sqlite, xml, ...)"]
+    OFFICE["Office files (doc, xls, ppt)"] -->|"Microsoft Office / LibreOffice"| DOC
+    OFFICE -->|"built in"| DATA["Data (csv, xlsx, json, yaml, toml, parquet, sqlite, xml, ...)"]
     EBOOK["Ebooks (epub, mobi, azw3)"] <-->|"Calibre / Pandoc"| DOC
     NB["Notebooks (ipynb)"] -->|"nbconvert"| DOC
     DOC <-->|"PyMuPDF / pdfplumber / pdf2docx / WeasyPrint"| PDF["PDF"]
@@ -276,7 +269,8 @@ flowchart LR
     MEDIA -->|"ffmpeg"| SUB["Subtitles (srt, vtt, ass, ssa, sub, sami)"]
     MEDIA -->|"ffmpeg 2-pass palette"| IMG["Images (png, jpg, webp, gif, heic, avif, ico, ...)"]
     RAW["Camera RAW (cr2, nef, arw, dng, ...)"] -->|"rawpy / LibRaw"| IMG
-    MODEL["3D Models (blend, fbx, glb, gltf, obj, stl)"] -->|"bpy render"| IMG
+    MODEL["3D Models (blend, fbx, glb, gltf, obj, stl, ply)"] -->|"Blender / trimesh"| IMG
+    MEDIA <-->|"faster-whisper / system voices"| TXT
     IMG -->|"vtracer / cairosvg"| SVG["SVG"]
     IMG -->|"Tesseract OCR (--intent ocr)"| TXT["Plain Text"]
     IMG -->|"pyzbar (--intent qr)"| TXT
@@ -286,28 +280,27 @@ flowchart LR
     FONT["Fonts (ttf, otf, woff, woff2)"]
 ```
 
-| Domain | Formats | Backend |
+| Domain | Formats | Done by |
 |---|---|---|
-| **Data** | `csv`, `xlsx`, `json`, `yaml`, `toml`, `parquet`, `feather`, `ods`, `xml`, `html`, `sqlite` | Native (`pandas` / `tomlkit`) |
-| **Documents** | `md`, `html`, `docx`, `odt`, `rtf`, `epub`, `latex`, `rst`, `txt`, `pptx`, `adoc`, `org`, `opml`, `man` | `pandoc` |
-| **Legacy Office** | `doc`, `xls`, `ppt` | `LibreOffice (soffice)` |
-| **Notebooks** | `ipynb` | `nbconvert` (executes & renders outputs) |
-| **PDF** | `pdf` (layout, tables, HTML+CSS, images) | `pymupdf` / `weasyprint` / `img2pdf` / `pdf2docx` |
-| **Images (Raster)** | `png`, `jpg/jpeg`, `webp`, `bmp`, `gif`, `tiff`, `ico`, `heic`, `avif`, `icns` | `Pillow` / `cairosvg` |
-| **Camera RAW** | `cr2`, `nef`, `arw`, `dng`, `raf`, `orf`, `rw2`, etc. | `rawpy` (LibRaw) |
-| **QR / Barcodes** | `txt/url` → `png/jpg` (gen), `img` → `txt` (decode) | `qrcode` / `pyzbar` |
-| **Vectorization** | `png`/`jpg`/etc. → `svg` | `vtracer` |
-| **3D Models** | `obj`, `stl`, `fbx`, `gltf`, `glb`, `blend`, `any → png` (Render) | `bpy` (Blender) |
-| **Web Extraction** | `url` → `md`, `txt`, `xml`, `html` | `trafilatura` / `markdownify` / `crawl4ai` |
-| **Audio** | `mp3`, `wav`, `flac`, `ogg`, `aac`, `m4a`, `opus`, `wma` | `ffmpeg` |
-| **Video** | `mp4`, `mkv`, `mov`, `webm`, `avi`, `flv`, `wmv`, `mpeg` | `ffmpeg` |
+| **Documents** | `docx`, `doc`, `pptx`, `ppt`, `odt`, `rtf`, `md`, `html`, `txt`, `latex`, `typst`, `rst`, `adoc`, `org`, `eml` and more | Microsoft Office / LibreOffice / `pandoc` / built in |
+| **PDF** | to text, Word, Excel, PowerPoint, pictures; from nearly everything | `pymupdf` / `pdf2docx` / `weasyprint` |
+| **Data** | `csv`, `tsv`, `xlsx`, `xls`, `ods`, `json`, `jsonl`, `yaml`, `toml`, `xml`, `ini`, `plist`, `parquet`, `feather`, `orc`, `sqlite`, `sql`, `ics`, `vcf` | built in (`pandas`) |
+| **Images** | `png`, `jpg`, `webp`, `gif`, `heic`, `avif`, `tiff`, `ico`, `icns`, `bmp`, `psd`, `jp2`, `tga`, `svg` and more | `Pillow` / `cairosvg` / `vtracer` |
+| **Camera RAW** | `cr2`, `cr3`, `nef`, `arw`, `dng`, `raf`, `orf`, `rw2` and more | `rawpy` |
+| **Text in images** | pictures and scans → text, documents, tables; QR and barcodes | `tesseract` / `pyzbar` / `qrcode` |
+| **Audio** | `mp3`, `wav`, `flac`, `ogg`, `aac`, `m4a`, `opus`, `wma`, `aiff`, `ac3` | `ffmpeg` |
+| **Speech** | audio and video → text and subtitles; text → spoken audio | `faster-whisper` / system voices |
+| **Video** | `mp4`, `mkv`, `mov`, `webm`, `avi`, `flv`, `wmv`, `mpeg`, `3gp`, `ogv` | `ffmpeg` |
 | **Subtitles** | `srt`, `vtt`, `ass`, `ssa`, `sub`, `sami` | `pysubs2` |
-| **Ebooks** | `epub`, `mobi`, `azw3` | `ebook-convert` |
-| **Fonts** | `ttf`, `otf`, `woff`, `woff2` | `fontTools` |
-| **OCR** | `png`, `jpg`, `webp`, `pdf`, etc. → `txt` | `tesseract` |
-| **Archives** | `zip`, `7z`, `tar`, `tar.gz`, `tar.bz2`, `tar.xz`, `rar`* | Python stdlib / `py7zr` / `rarfile` |
+| **Ebooks & comics** | `epub`, `fb2`, `mobi`, `azw3`, `cbz`, `cbr`* | `pandoc` / calibre |
+| **Notebooks & code** | `ipynb`, `py` and source files | `nbconvert` / built in |
+| **3D models** | `obj`, `stl`, `ply`, `glb`, `gltf`, `3mf`, `off`, `fbx`, `blend`, `usdz`; also as a picture | Blender / `trimesh` |
+| **Fonts** | `ttf`, `otf`, `woff`, `woff2`; also a specimen picture | `fontTools` |
+| **Archives** | `zip`, `7z`, `tar`, `tar.gz`, `tar.bz2`, `tar.xz`, `rar`* | built in / `py7zr` / `rarfile` |
 
-*\* Note: RAR is an extract-only format (RAR creation requires proprietary tools).*
+What cannot be converted well: scans and photos are only as good as the text recognition, a PDF turned into Word is a reconstruction, and Kindle formats need calibre.
+
+*\* Read only: creating RAR files requires proprietary tools.*
 
 ---
 
@@ -317,19 +310,20 @@ The magic of `morph` lies in its modular graph architecture.
 
 ```text
 morph/
-├── cli.py                # Typer CLI (run, batch, pack, formats, history, undo, deps, doctor, config, gui)
-├── engine.py             # Shared planning & atomic execution engine + structured events
-├── registry.py           # Multi-edge weighted Dijkstra router (intents, priority, lossiness, caveats)
-├── config.py             # Scoped ~/.morphrc loader & generator (route > backend > family > global)
-├── context.py            # Per-hop command & warning collector (contextvars)
-├── deps.py               # OS binary detection, argv-safe installer & runtime doctor
-├── batch.py              # Parallel batch runner with collision detection & per-route options
-├── history.py            # Thread-safe multi-output JSONL history & safe undo
-├── ui_helpers.py         # Shared UI formatting, validation & argv-safe install runner
-├── tui.py                # Textual keyboard-driven TUI (Convert, History/Undo, Deps/Doctor)
-├── gui.py                # CustomTkinter desktop GUI (Convert, Batch, Pack, History, Formats, Deps)
-└── converters/           # Auto-discovered converter plugins
+├── cli.py, cli_convert.py   # The command line
+├── session.py               # What the terminal app and the window share
+├── tui.py, gui.py           # The terminal app and the desktop window
+├── engine.py                # Plans a route, runs it safely, falls back to another
+├── registry.py              # Finds the best route between two formats
+├── formats.py               # Names, extensions, aliases, detection, suggestions
+├── batch.py, combine.py     # Many files, and many files into one
+├── history.py               # What was converted, and undo
+├── deps.py, proc.py         # External tools: finding, installing, running
+├── workers.py               # Libraries that can crash or hang run in their own process
+└── converters/              # One file per kind of conversion, found automatically
 ```
+
+To check conversions against your own files, put `test.<ext>` files in a folder and run `python scripts/audit_conversions.py <folder>`.
 
 ### Adding a new conversion is trivial
 

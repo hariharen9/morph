@@ -23,8 +23,8 @@ def resolve_morph_command() -> str:
     """Resolve the command string to launch morph from Explorer."""
     exe = shutil.which("morph")
     if exe:
-        return f'"{exe}" "%1"'
-    return f'"{sys.executable}" -m morph.cli "%1"'
+        return f'"{exe}" gui "%1"'
+    return f'"{sys.executable}" -m morph.cli gui "%1"'
 
 
 def context_menu_status() -> dict:

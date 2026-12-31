@@ -12,11 +12,17 @@ import warnings
 from pathlib import Path
 from typing import Optional, Union
 
-import pandas as pd
-from openpyxl import load_workbook
-
 from ..context import record_warning
+from ..lazy import lazy
 from ..registry import ConversionResult, OptionSpec, register
+
+pd = lazy("pandas")
+
+
+def load_workbook(*args, **kwargs):
+    import openpyxl
+
+    return openpyxl.load_workbook(*args, **kwargs)
 
 # ─────────────────────────── helpers ────────────────────────────────────────
 
@@ -103,6 +109,11 @@ def _df_to_csv(
     date_format: Optional[str] = None,
 ) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    if date_format is None:  # a date without a time should not gain "00:00:00"
+        for col in df.columns[[str(t).startswith("datetime") for t in df.dtypes]]:
+            days = df[col].dropna()
+            if len(days) and (days == days.dt.normalize()).all():
+                df[col] = df[col].dt.strftime("%Y-%m-%d")
     df.to_csv(output_path, sep=delimiter, encoding=encoding, lineterminator=line_terminator,
               quoting=quoting, na_rep=na_rep, index=include_index,
               date_format=date_format or "%Y-%m-%d %H:%M:%S")
@@ -245,8 +256,8 @@ _QUOTING_MAP = {"minimal": csv.QUOTE_MINIMAL, "all": csv.QUOTE_ALL,
                 "nonnumeric": csv.QUOTE_NONNUMERIC, "none": csv.QUOTE_NONE}
 
 
-@register("xlsx", "csv", backend="native", family="data",
-          description="xlsx → csv", lossy=True, options=OPTIONS,
+@register("xlsx", "csv", backend="excel", family="data",
+          description="xlsx → csv", lossiness="metadata_loss", priority=15, options=OPTIONS,
           multi_output=True,
           caveats=("multi-sheet workbooks write one CSV per visible sheet unless --combine is set",))
 def xlsx_to_csv(input_path: Path, output_path: Path, **options) -> ConversionResult:

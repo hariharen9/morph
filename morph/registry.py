@@ -1,35 +1,46 @@
 """
-registry.py — morph's multi-edge weighted conversion graph router.
+registry.py — the conversion graph and the router that searches it.
 
-Every converter registers itself as a directed edge `(src, dst)` with explicit
-metadata: backend, family, intent ("convert" | "extract" | "ocr" | "qr" |
-"render" | "vectorize"), priority, lossiness level, optional caveats, and
-multi-output capability.
+Every converter registers itself as a directed edge `(src, dst)` with facts
+about itself: which tool it uses, how much it loses, how good it is compared
+with other ways of doing the same thing. Several edges can exist for one pair.
 
-Multiple backends/intents can coexist for the same `(src, dst)` pair without
-alphabetical import-order overwriting (for example, `png -> txt` offers both
-Tesseract OCR and pyzbar QR/barcode decoding). Route selection uses cost-aware
-Dijkstra search that prefers direct -> lossless -> high-priority -> same-domain
-paths, while allowing users to explicitly select `--backend` or `--intent`.
+The router finds the cheapest path, where cost means "how much worse is the
+result", not just "how many steps":
+
+  • an edge whose tool is not installed costs far more than one that can run
+  • visual and structural losses add up along the path
+  • an edge can be `terminal` (its output is for people, not for converting on)
+  • once content has been flattened into pixels or sound, edges that read text
+    or audio back out are off limits, so a 3D render is never OCR'd to "text"
+  • edges that are only right on request (QR codes) are never picked silently
 """
 
 from __future__ import annotations
 
 import heapq
-from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Literal, Optional
 
-IntentType = Literal["convert", "extract", "ocr", "qr", "render", "vectorize"]
+from .formats import detect_format, normalize  # noqa: F401  (detect_format re-exported)
+
+IntentType = Literal["convert", "extract", "ocr", "transcribe", "qr", "render", "speak", "vectorize"]
 LossinessLevel = Literal["lossless", "metadata_loss", "visual_loss", "structural_loss"]
 
 _LOSSINESS_PENALTY: dict[str, float] = {
     "lossless": 0.0,
-    "metadata_loss": 0.8,
-    "visual_loss": 1.6,
-    "structural_loss": 2.4,
+    "metadata_loss": 1.0,
+    "visual_loss": 4.0,
+    "structural_loss": 9.0,
 }
+
+# Intents that turn content into pixels or sound, and those that read it back.
+_FLATTENING = {"render", "speak"}
+_EXTRACTIVE = {"ocr", "transcribe", "extract", "vectorize"}
+
+WILDCARD = "*"
+_UNAVAILABLE_PENALTY = 60.0
 
 
 @dataclass
@@ -92,6 +103,10 @@ class ConverterSpec:
     lossiness: str = ""                # lossless | metadata_loss | visual_loss | structural_loss
     multi_output: bool = False         # True if conversion may emit multiple files or a zip
     caveats: tuple[str, ...] = field(default_factory=tuple)
+    requires_module: Optional[str] = None                # optional Python package this edge needs
+    available: Optional[Callable[[], bool]] = None       # extra runtime check, e.g. "is Word installed"
+    terminal: bool = False             # output is a dead end for further conversion
+    auto: bool = True                  # False: only used when asked for by backend/intent
 
     def __post_init__(self) -> None:
         if not self.lossiness:
@@ -111,36 +126,15 @@ class ConverterSpec:
 
 def _edge_sort_key(spec: ConverterSpec) -> tuple:
     """Lower tuple = more preferred edge."""
-    intent_rank = {
-        "convert": 0,
-        "render": 1,
-        "vectorize": 1,
-        "extract": 2,
-        "ocr": 2,
-        "qr": 3,
-    }.get(spec.intent, 4)
-    loss_rank = _LOSSINESS_PENALTY.get(spec.lossiness, 2.0)
-    return (-spec.priority, intent_rank, loss_rank, spec.backend, spec.edge_id)
+    return (not spec.auto, -spec.priority, _LOSSINESS_PENALTY.get(spec.lossiness, 4.0), spec.backend, spec.edge_id)
 
 
-def _edge_cost(spec: ConverterSpec, prev_family: Optional[str] = None) -> float:
-    """Cost heuristic for Dijkstra shortest-quality path selection.
-
-    Direct hops dominate (base cost 10), then quality/lossiness, priority,
-    intent, and cross-domain transitions add small tie-breaking penalties.
-    """
-    cost = 10.0
-    cost += _LOSSINESS_PENALTY.get(spec.lossiness, 2.0)
-    cost += max(-3.0, min(3.0, (10 - spec.priority) * 0.1))
-    if spec.intent == "qr":
-        cost += 0.9
-    elif spec.intent == "ocr":
-        cost += 0.6
-    elif spec.intent == "extract":
-        cost += 0.3
-    if prev_family and prev_family != spec.family:
-        cost += 2.5
-    return max(0.1, cost)
+def _edge_cost(spec: ConverterSpec) -> float:
+    """How much worse the result gets by taking this edge. Lower is better."""
+    cost = 10.0 + _LOSSINESS_PENALTY.get(spec.lossiness, 4.0)
+    # Below-par converters are fallbacks: a good two-step route should beat them.
+    cost += (10 - spec.priority) * 1.5 if spec.priority < 10 else -min(3.0, (spec.priority - 10) * 0.1)
+    return cost
 
 
 # Cross-domain transitions that make sense automatically even when
@@ -161,7 +155,12 @@ _NATURAL_CROSS_FAMILY: set[tuple[str, str]] = {
     ("document", "ebook"),
     ("3d_model", "image"),
     ("font", "font"),
+    ("audio", "subtitle"), ("audio", "document"), ("video", "document"), ("document", "audio"),
+    ("subtitle", "document"), ("subtitle", "data"), ("ebook", "image"), ("image", "video"), ("audio", "video"),
 }
+
+
+AvailabilityCheck = Callable[[ConverterSpec], bool]
 
 
 class _PrimaryEdgesView(dict):
@@ -173,6 +172,7 @@ class Registry:
     def __init__(self) -> None:
         self._multi_edges: dict[tuple[str, str], list[ConverterSpec]] = {}
         self._edges: dict[tuple[str, str], ConverterSpec] = _PrimaryEdgesView()
+        self._graph: Optional[dict[str, list[ConverterSpec]]] = None
 
     def register(
         self,
@@ -191,6 +191,10 @@ class Registry:
         lossiness: str = "",
         multi_output: bool = False,
         caveats: Optional[Iterable[str]] = None,
+        requires_module: Optional[str] = None,
+        available: Optional[Callable[[], bool]] = None,
+        terminal: bool = False,
+        auto: bool = True,
     ):
         """Decorator: register `func` as a converter edge for src -> dst."""
         def deco(func: Callable[..., ConversionResult]):
@@ -210,6 +214,10 @@ class Registry:
                 lossiness=lossiness,
                 multi_output=multi_output,
                 caveats=tuple(caveats or ()),
+                requires_module=requires_module,
+                available=available,
+                terminal=terminal,
+                auto=auto,
             )
             bucket = self._multi_edges.setdefault(spec.key, [])
             # Replace only if exact same (src, dst, backend, intent) is re-registered
@@ -220,6 +228,7 @@ class Registry:
             bucket.append(spec)
             bucket.sort(key=_edge_sort_key)
             self._edges[spec.key] = bucket[0]
+            self._graph = None
             return func
         return deco
 
@@ -230,10 +239,8 @@ class Registry:
         return specs
 
     def all_formats(self) -> set[str]:
-        fmts: set[str] = set()
-        for s, d in self._multi_edges:
-            fmts.add(s)
-            fmts.add(d)
+        fmts = {f for pair in self._multi_edges for f in pair}
+        fmts.discard(WILDCARD)
         return fmts
 
     def direct_edges(
@@ -246,6 +253,8 @@ class Registry:
     ) -> list[ConverterSpec]:
         """All direct converter specs for (src, dst), ranked best-first."""
         bucket = list(self._multi_edges.get((_norm(src), _norm(dst)), ()))
+        if not bucket and _norm(src) != _norm(dst):
+            bucket = list(self._multi_edges.get((WILDCARD, _norm(dst)), ()))
         if backend:
             b = backend.lower()
             bucket = [s for s in bucket if s.backend.lower() == b]
@@ -266,11 +275,13 @@ class Registry:
         return edges[0] if edges else None
 
     def _build_graph(self) -> dict[str, list[ConverterSpec]]:
-        graph: dict[str, list[ConverterSpec]] = {}
-        for bucket in self._multi_edges.values():
-            for spec in bucket:
-                graph.setdefault(spec.src, []).append(spec)
-        return graph
+        if self._graph is None:
+            graph: dict[str, list[ConverterSpec]] = {}
+            for bucket in self._multi_edges.values():
+                for spec in bucket:
+                    graph.setdefault(spec.src, []).append(spec)
+            self._graph = graph
+        return self._graph
 
     def _is_transition_allowed(
         self,
@@ -282,6 +293,78 @@ class Registry:
             return True
         return (prev_family, spec.family) in _NATURAL_CROSS_FAMILY
 
+    def _search(
+        self,
+        src: str,
+        dst: Optional[str],
+        *,
+        backend: Optional[str] = None,
+        intent: Optional[str] = None,
+        allow_cross_domain: bool = True,
+        max_hops: int = 4,
+        is_available: Optional[AvailabilityCheck] = None,
+        exclude: frozenset[str] = frozenset(),
+        require_available: bool = False,
+    ) -> dict[str, list[ConverterSpec]]:
+        """Dijkstra from `src`. Returns {format: best path}, stopping early at `dst`."""
+        graph = self._build_graph()
+        usable: dict[str, bool] = {}
+
+        def can_run(spec: ConverterSpec) -> bool:
+            if is_available is None:
+                return True
+            if spec.edge_id not in usable:
+                usable[spec.edge_id] = is_available(spec)
+            return usable[spec.edge_id]
+
+        found: dict[str, list[ConverterSpec]] = {}
+        done: set[tuple] = set()
+        counter = 0
+        # (cost, tiebreak, node, backend seen, intent seen, flattened, path)
+        heap: list[tuple] = [(0.0, 0, src, backend is None, intent is None, False, [])]
+        while heap:
+            cost, _, node, ok_b, ok_i, flat, path = heapq.heappop(heap)
+            state = (node, ok_b, ok_i, flat, bool(path and path[-1].terminal))
+            if state in done:
+                continue
+            done.add(state)
+            if path and ok_b and ok_i and node not in found:
+                found[node] = path
+                if node == dst:
+                    return found
+            if len(path) >= max_hops or (path and path[-1].terminal):
+                continue
+
+            visited = {src, *(s.dst for s in path)}
+            for spec in graph.get(node, ()):
+                if spec.dst in visited or spec.edge_id in exclude:
+                    continue
+                hit_b = backend is not None and spec.backend.lower() == backend
+                hit_i = intent is not None and spec.intent.lower() == intent
+                if not spec.auto and not (hit_b or hit_i):
+                    continue
+                if flat and spec.intent in _EXTRACTIVE:
+                    continue
+                if spec.intent == "speak" and any(s.intent == "transcribe" for s in path):
+                    continue  # speech -> text -> computer voice is never what anyone wants
+                if spec.terminal and dst is not None and spec.dst != dst:
+                    continue
+                if not self._is_transition_allowed(spec, path[-1].family if path else None, allow_cross_domain):
+                    continue
+                step = _edge_cost(spec)
+                if not can_run(spec):
+                    if require_available:
+                        continue
+                    step += _UNAVAILABLE_PENALTY
+                if hit_b or hit_i:
+                    step = max(0.1, step - 5.0)
+                counter += 1
+                heapq.heappush(heap, (
+                    cost + step, counter, spec.dst, ok_b or hit_b, ok_i or hit_i,
+                    flat or spec.intent in _FLATTENING, path + [spec],
+                ))
+        return found
+
     def find_path(
         self,
         src: str,
@@ -290,69 +373,41 @@ class Registry:
         backend: Optional[str] = None,
         intent: Optional[str] = None,
         allow_cross_domain: bool = True,
-        max_hops: int = 5,
+        max_hops: int = 4,
+        is_available: Optional[AvailabilityCheck] = None,
+        exclude: Iterable[str] = (),
+        require_available: bool = False,
     ) -> Optional[list[ConverterSpec]]:
-        """Cost-aware shortest conversion path from src to dst.
+        """Best conversion path from src to dst, or None.
 
-        If `backend` or `intent` is specified, the selected path must include
-        at least one hop matching that constraint (or match directly for 1-hop).
+        `backend` / `intent` must be satisfied by at least one hop. Pass
+        `is_available` to prefer converters whose tools are installed, and
+        `exclude` (edge ids) to route around converters that already failed.
         """
         src, dst = _norm(src), _norm(dst)
         if src == dst:
             return []
+        backend = backend.lower() if backend else None
+        intent = intent.lower() if intent else None
+        excluded = frozenset(exclude)
 
-        want_backend = backend.lower() if backend else None
-        want_intent = intent.lower() if intent else None
-
-        # Fast-path direct edge when available
-        direct_matches = self.direct_edges(src, dst, backend=want_backend, intent=want_intent)
-        if direct_matches:
-            return [direct_matches[0]]
-
-        graph = self._build_graph()
-        counter = 0
-        # heap entries: (cost, hops, counter, node, matched_backend, matched_intent, prev_family, path)
-        heap: list[tuple[float, int, int, str, bool, bool, Optional[str], list[ConverterSpec]]] = [
-            (0.0, 0, counter, src, want_backend is None, want_intent is None, None, [])
-        ]
-        best_cost: dict[tuple[str, bool, bool], float] = {}
-
-        while heap:
-            cost, hops, _, node, ok_b, ok_i, prev_fam, path = heapq.heappop(heap)
-            state = (node, ok_b, ok_i)
-            if state in best_cost and cost >= best_cost[state]:
+        # An installed, first-class direct converter always beats a chain.
+        for spec in self.direct_edges(src, dst, backend=backend, intent=intent):
+            if spec.edge_id in excluded or not (spec.auto or backend or intent):
                 continue
-            best_cost[state] = cost
+            if spec.priority >= 8 and (is_available is None or is_available(spec)):
+                return [spec]
 
-            if node == dst and ok_b and ok_i:
-                return path
-            if hops >= max_hops:
-                continue
-
-            for spec in graph.get(node, []):
-                if any(s.src == spec.dst for s in path) or spec.dst == src:
-                    continue
-                if not self._is_transition_allowed(spec, prev_fam, allow_cross_domain):
-                    continue
-                new_ok_b = ok_b or (spec.backend.lower() == want_backend)
-                new_ok_i = ok_i or (spec.intent.lower() == want_intent)
-                # Keep direct-style search tight: don't take a hop that passes through dst
-                # without satisfying constraints
-                step_cost = _edge_cost(spec, prev_fam)
-                if want_backend and spec.backend.lower() == want_backend:
-                    step_cost -= 3.0
-                if want_intent and spec.intent.lower() == want_intent:
-                    step_cost -= 3.0
-                step_cost = max(0.1, step_cost)
-                new_cost = cost + step_cost
-                new_state = (spec.dst, new_ok_b, new_ok_i)
-                if new_state in best_cost and new_cost >= best_cost[new_state]:
-                    continue
-                counter += 1
-                heapq.heappush(
-                    heap,
-                    (new_cost, hops + 1, counter, spec.dst, new_ok_b, new_ok_i, spec.family, path + [spec]),
-                )
+        found = self._search(
+            src, dst, backend=backend, intent=intent, allow_cross_domain=allow_cross_domain,
+            max_hops=max_hops, is_available=is_available, exclude=excluded, require_available=require_available,
+        )
+        if dst in found:
+            return found[dst]
+        # Last resorts: a direct edge that is not normally automatic.
+        for spec in self.direct_edges(src, dst, backend=backend, intent=intent):
+            if spec.edge_id not in excluded and not (require_available and is_available and not is_available(spec)):
+                return [spec]
         return None
 
     def find_alternatives(
@@ -362,84 +417,59 @@ class Registry:
         *,
         limit: int = 6,
         allow_cross_domain: bool = True,
+        is_available: Optional[AvailabilityCheck] = None,
     ) -> list[list[ConverterSpec]]:
-        """Return distinct direct/alternate routes from src to dst, ranked best-first."""
+        """Distinct ways to get from src to dst, best first."""
         src, dst = _norm(src), _norm(dst)
         if src == dst:
             return []
-
         results: list[list[ConverterSpec]] = []
-        seen_sigs: set[tuple[str, ...]] = set()
+        seen: set[tuple[str, ...]] = set()
 
-        # First include all direct edges
+        def add(path: Optional[list[ConverterSpec]]) -> None:
+            if path and len(results) < limit:
+                # A detour through the same tools (mp4 → mkv → gif) is not a real alternative.
+                if any(len(r) < len(path) and {s.backend for s in path} <= {s.backend for s in r} for r in results):
+                    return
+                sig = tuple(s.edge_id for s in path)
+                if sig not in seen:
+                    seen.add(sig)
+                    results.append(path)
+
+        opts: dict = {"allow_cross_domain": allow_cross_domain, "is_available": is_available}
+        add(self.find_path(src, dst, **opts))
         for spec in self.direct_edges(src, dst):
-            sig = (spec.edge_id,)
-            if sig not in seen_sigs:
-                seen_sigs.add(sig)
-                results.append([spec])
-            if len(results) >= limit:
-                return results
-
-        # Then best overall route if not yet listed
-        primary = self.find_path(src, dst, allow_cross_domain=allow_cross_domain)
-        if primary:
-            sig = tuple(s.edge_id for s in primary)
-            if sig not in seen_sigs:
-                seen_sigs.add(sig)
-                results.append(primary)
-
-        # Also check distinct intent/backend single-constraint variants
-        for spec in self._build_graph().get(src, []):
-            if len(results) >= limit:
-                break
-            if spec.dst == dst:
-                continue
-            tail = self.find_path(spec.dst, dst, allow_cross_domain=allow_cross_domain, max_hops=3)
-            if tail and not any(t.src == src or t.dst == src for t in tail):
-                candidate = [spec] + tail
-                sig = tuple(s.edge_id for s in candidate)
-                if sig not in seen_sigs:
-                    seen_sigs.add(sig)
-                    results.append(candidate)
-
-        return results[:limit]
+            add([spec])
+        # Knock out one edge of each known route at a time to surface the next-best chain.
+        frontier = list(results)
+        while frontier and len(results) < limit:
+            for spec in frontier.pop(0):
+                before = len(results)
+                blocked = {s.edge_id for s in self.direct_edges(src, dst)} | {spec.edge_id}
+                add(self.find_path(src, dst, exclude=blocked, require_available=is_available is not None, **opts))
+                if len(results) > before:
+                    frontier.append(results[-1])
+        return results
 
     def reachable_targets(
         self,
         src: str,
         *,
         allow_cross_domain: bool = True,
+        is_available: Optional[AvailabilityCheck] = None,
     ) -> dict[str, list[ConverterSpec]]:
         """Every format reachable from src, mapped to its best path."""
         src = _norm(src)
-        graph = self._build_graph()
-
-        results: dict[str, list[ConverterSpec]] = {}
-        best_cost: dict[str, float] = {src: 0.0}
-        counter = 0
-        heap: list[tuple[float, int, str, Optional[str], list[ConverterSpec]]] = [
-            (0.0, counter, src, None, [])
-        ]
-
-        while heap:
-            cost, _, node, prev_fam, path = heapq.heappop(heap)
-            if cost > best_cost.get(node, float("inf")):
+        results = self._search(src, None, allow_cross_domain=allow_cross_domain, is_available=is_available)
+        for (s, d), bucket in self._multi_edges.items():
+            if s not in (src, WILDCARD) or d == src:
                 continue
-            if node != src and node not in results:
-                results[node] = path
-            if len(path) >= 5:
-                continue
-            for spec in graph.get(node, []):
-                if spec.dst == src or any(s.src == spec.dst for s in path):
-                    continue
-                if not self._is_transition_allowed(spec, prev_fam, allow_cross_domain):
-                    continue
-                new_cost = cost + _edge_cost(spec, prev_fam)
-                if new_cost < best_cost.get(spec.dst, float("inf")):
-                    best_cost[spec.dst] = new_cost
-                    results[spec.dst] = path + [spec]
-                    counter += 1
-                    heapq.heappush(heap, (new_cost, counter, spec.dst, spec.family, path + [spec]))
+            best = next((e for e in bucket if e.priority >= 8 and (e.auto or d not in results)
+                         and (is_available is None or is_available(e))), None)
+            if s == src and best:
+                results[d] = [best]
+            elif d not in results:
+                results[d] = [bucket[0]]
         return results
 
     def combined_options(self, path: list[ConverterSpec]) -> list[OptionSpec]:
@@ -461,10 +491,7 @@ class Registry:
                         colliding_other = fl
                         break
                 if colliding_other:
-                    raise ValueError(
-                        f"Flag collision on {colliding_other!r} between "
-                        f"{seen_by_flag[colliding_other].name!r} and {opt.name!r}"
-                    )
+                    continue  # the earlier hop keeps the flag; this one uses its default
                 for fl in opt.flags:
                     seen_by_flag[fl] = opt
                 seen_names.add(opt.name)
@@ -497,7 +524,8 @@ class Registry:
         """All formats grouped by their primary converter family."""
         families: dict[str, set[str]] = {}
         for spec in self._edges.values():
-            families.setdefault(spec.family, set()).add(spec.src)
+            if spec.src != WILDCARD:
+                families.setdefault(spec.family, set()).add(spec.src)
             families.setdefault(spec.family, set()).add(spec.dst)
         return families
 
@@ -541,25 +569,7 @@ class Registry:
 
 
 def _norm(fmt: str) -> str:
-    return fmt.lower().lstrip(".")
-
-
-# extensions where the true format spans more than one suffix
-_COMPOUND_EXTENSIONS = {
-    ".tar.gz": "tar.gz", ".tgz": "tar.gz",
-    ".tar.bz2": "tar.bz2", ".tbz2": "tar.bz2",
-    ".tar.xz": "tar.xz", ".txz": "tar.xz",
-}
-
-
-def detect_format(path: Path) -> str:
-    """Format id for a file path, correctly handling compound extensions
-    like .tar.gz (where Path.suffix alone would only see '.gz')."""
-    name = path.name.lower()
-    for ext, fmt in _COMPOUND_EXTENSIONS.items():
-        if name.endswith(ext):
-            return fmt
-    return _norm(path.suffix)
+    return normalize(fmt)
 
 
 # Single shared instance every converter module registers against.

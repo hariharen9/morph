@@ -15,16 +15,19 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional, cast
 
-import chardet
-import openpyxl
-import openpyxl.cell
-import pandas as pd
-from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-from openpyxl.utils import get_column_letter
-from openpyxl.worksheet.table import Table, TableStyleInfo
-
-from ..context import record_warning
+from ..lazy import lazy
 from ..registry import ConversionResult, OptionSpec, register
+
+chardet = lazy("chardet")
+openpyxl = lazy("openpyxl")
+pd = lazy("pandas")
+
+
+def get_column_letter(index: int) -> str:
+    from openpyxl.utils import get_column_letter as letter
+
+    return letter(index)
+
 
 # ─────────────────────────── helpers ────────────────────────────────────────
 
@@ -126,6 +129,8 @@ def _safe_table_name(sheet_title: str) -> str:
 
 
 def _apply_table_style(ws, n_rows: int, n_cols: int, table_style: str = "TableStyleMedium9") -> None:
+    from openpyxl.worksheet.table import Table, TableStyleInfo
+
     if n_rows < 1 or n_cols < 1:
         return
     ref = f"A1:{get_column_letter(n_cols)}{n_rows + 1}"
@@ -144,6 +149,8 @@ def _apply_table_style(ws, n_rows: int, n_cols: int, table_style: str = "TableSt
 
 
 def _style_header(ws, n_cols: int, header_bg: str = "1F3864", header_fg: str = "FFFFFF") -> None:
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+
     fill = PatternFill("solid", fgColor=header_bg)
     font = Font(bold=True, color=header_fg, size=11)
     alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
@@ -157,6 +164,8 @@ def _style_header(ws, n_cols: int, header_bg: str = "1F3864", header_fg: str = "
 
 
 def _apply_row_banding(ws, n_rows: int, n_cols: int, band_color: str = "EEF2FF") -> None:
+    from openpyxl.styles import PatternFill
+
     fill = PatternFill("solid", fgColor=band_color)
     for row_idx in range(3, n_rows + 2, 2):
         for col_idx in range(1, n_cols + 1):
@@ -245,7 +254,7 @@ def _write_workbook(
 
     for row_idx, row in enumerate(df.itertuples(index=False), start=2):
         for col_idx, value in enumerate(row, start=1):
-            cell = cast(openpyxl.cell.Cell, ws.cell(row=row_idx, column=col_idx))
+            cell = ws.cell(row=row_idx, column=col_idx)
             if pd.isna(value) if not isinstance(value, str) else False:  # type: ignore[arg-type]
                 cell.value = None
             elif isinstance(value, (int, float, bool)):
@@ -325,8 +334,8 @@ OPTIONS = [
                default=False, action="store_true"),
 ]
 
-@register("csv", "xlsx", backend="native", family="data",
-          description="csv → xlsx (styled workbook)", options=OPTIONS)
+@register("csv", "xlsx", backend="excel-styled", family="data",
+          description="csv → xlsx (styled workbook)", options=OPTIONS, priority=15)
 def csv_to_xlsx(input_path: Path, output_path: Path, **options) -> ConversionResult:
     stats = _write_workbook(input_path, output_path, **options)
     return ConversionResult(output=stats["output"], rows=stats["rows"])

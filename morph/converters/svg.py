@@ -55,9 +55,23 @@ def _svg_to_pdf(input_path: Path, output_path: Path, **_options) -> ConversionRe
     return ConversionResult(output=output_path)
 
 
-register("svg", "png", backend="cairosvg", family="image",
-          description="svg → png (rasterize)", options=_RASTER_OPTIONS)(_svg_to_png)
-register("svg", "jpg", backend="cairosvg", family="image",
-          description="svg → jpg (rasterize, flattened)", lossy=True, options=_RASTER_OPTIONS)(_svg_to_jpg)
-register("svg", "pdf", backend="cairosvg", family="document",
-          description="svg → pdf (vector-preserving)")(_svg_to_pdf)
+
+
+def _svg_with_mupdf(input_path: Path, output_path: Path, *, width: Optional[int] = None, **_options) -> ConversionResult:
+    """Fallback that needs no Cairo library."""
+    import fitz
+
+    with fitz.open(str(input_path)) as doc:
+        page = doc[0]
+        zoom = width / page.rect.width if width else 2.0
+        page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=True).save(str(output_path))
+    return ConversionResult(output=output_path)
+
+
+register("svg", "png", backend="cairosvg", family="image", description="svg → png", options=_RASTER_OPTIONS,
+         lossiness="metadata_loss", priority=12)(_svg_to_png)
+register("svg", "png", backend="pymupdf", family="image", description="svg → png (built in)", options=_RASTER_OPTIONS[:1],
+         lossiness="metadata_loss", priority=8)(_svg_with_mupdf)
+register("svg", "jpg", backend="cairosvg", family="image", description="svg → jpg (white background)",
+         lossiness="visual_loss", options=_RASTER_OPTIONS)(_svg_to_jpg)
+register("svg", "pdf", backend="cairosvg", family="document", description="svg → pdf (stays vector)", priority=14)(_svg_to_pdf)

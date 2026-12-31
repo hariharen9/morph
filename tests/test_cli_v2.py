@@ -59,7 +59,7 @@ def test_formats_and_deps_and_doctor_json():
 
 
 def test_config_scoped_show_and_path(tmp_path, monkeypatch):
-    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.setenv("MORPH_HOME", str(tmp_path))
     res_path = runner.invoke(app, ["config", "--path"])
     assert res_path.exit_code == 0
     assert ".morphrc" in res_path.stdout

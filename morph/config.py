@@ -28,6 +28,7 @@ Precedence (highest wins):
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any, Optional
 
@@ -36,8 +37,13 @@ import yaml
 from .registry import ConverterSpec, Registry
 
 
+def home_dir() -> Path:
+    """Where settings and history live. MORPH_HOME overrides the user's home folder."""
+    return Path(os.environ.get("MORPH_HOME") or Path.home())
+
+
 def get_config_path() -> Path:
-    return Path.home() / ".morphrc"
+    return home_dir() / ".morphrc"
 
 
 def load_raw_config(path: Optional[Path] = None) -> tuple[dict[str, Any], Optional[str]]:

@@ -3,19 +3,14 @@ from pathlib import Path
 import pytest
 
 
+def test_csv_to_parquet(dummy_files):
+    import pandas as pd
+    from morph.converters.tabular import convert_table
 
-def test_pandas_native_conversion(dummy_files):
-    # Actually test csv -> parquet
-    # PyArrow and pandas are installed, so this will work natively
-    from morph.converters.pandas_extra import csv_to_parquet
-    
-    csv_file = dummy_files["csv"]
-    parquet_out = dummy_files["dir"] / "out.parquet"
-    
-    result = csv_to_parquet(csv_file, parquet_out)
-    
-    assert result.output.exists()
-    assert result.output.stat().st_size > 0
+    out = dummy_files["dir"] / "out.parquet"
+    convert_table(dummy_files["csv"], out, src="csv", dst="parquet")
+
+    assert pd.read_parquet(out).to_dict("records") == [{"a": 1, "b": 2, "c": 3}]
 
 
 def test_ffmpeg_video_conversion_mocked(dummy_files, mocker):
@@ -51,80 +46,31 @@ def test_ffmpeg_video_conversion_mocked(dummy_files, mocker):
     assert any("scale=1920:1080" in flag for flag in called_cmd)
 
 
-def test_ffmpeg_extract_audio_mocked(dummy_files, mocker):
+def test_extract_audio_passes_bitrate(dummy_files, mocker):
     mock_run = mocker.patch("morph.converters.video.run_ffmpeg")
     from morph.converters.video import _extract_audio
-    
-    mp4_file = dummy_files["mp4"]
-    mp3_out = dummy_files["dir"] / "out.mp3"
-    
-    _extract_audio(mp4_file, mp3_out, bitrate="192k")
-    
-    called_cmd = mock_run.call_args[0][0]
-    assert "-vn" in called_cmd  # Video null (extract audio)
-    assert "-b:a" in called_cmd
-    assert "192k" in called_cmd
+
+    _extract_audio(dummy_files["mp4"], dummy_files["dir"] / "out.mp3", bitrate="192k")
+
+    cmd = mock_run.call_args[0][0]
+    assert cmd[cmd.index("-b:a") + 1] == "192k"
 
 
-def test_pandoc_fallback_mocked(dummy_files, mocker):
-    """Test that pandoc correctly falls back to pdflatex if xelatex fails."""
-    # We mock subprocess.run in documents.py
-    # xelatex fails (returncode 1), pdflatex succeeds (returncode 0)
-    mock_run = mocker.patch("morph.converters.documents.subprocess.run")
-    
-    class MockCompletedProcess:
-        def __init__(self, returncode, stderr):
-            self.returncode = returncode
-            self.stderr = stderr
-            self.stdout = b""
+def test_another_backend_takes_over_when_the_first_choice_fails(dummy_files, monkeypatch):
+    import dataclasses
+    from morph import engine
 
-    def mock_run_side_effect(cmd, **kwargs):
-        if "xelatex" in cmd:
-            return MockCompletedProcess(1, b"xelatex error")
-        return MockCompletedProcess(0, b"")
-        
-    mock_run.side_effect = mock_run_side_effect
-    mocker.patch("morph.converters.documents.shutil.which", return_value="path")
-    
-    from morph.converters.documents import _pandoc_convert
-    
-    md_file = dummy_files["md"]
-    pdf_out = dummy_files["dir"] / "out.pdf"
-    
-    _pandoc_convert(md_file, pdf_out, src="md", dst="pdf")
-    
-    # It should have called subprocess.run at least twice (one for xelatex, one for pdflatex fallback)
-    assert mock_run.call_count >= 2
-    first_call_cmd = mock_run.call_args_list[0][0][0]
-    assert "--pdf-engine" in first_call_cmd
-    assert "xelatex" in first_call_cmd
+    def broken(i, o, **kw):
+        raise RuntimeError("tool crashed")
 
+    plan = engine.plan_conversion(dummy_files["md"], dummy_files["dir"] / "doc.html", raw_config={})
+    first = plan.path[0].backend
+    plan.path = [dataclasses.replace(plan.path[0], func=broken)]
+    report = engine.execute_plan(plan, raw_config={})
 
-def test_preprocess_svgs_fallback(dummy_files):
-    from morph.converters.documents import _preprocess_svgs
-    
-    # Create a dummy markdown file referencing an SVG image
-    md_content = "# Test\n![License](https://img.shields.io/badge/License-MIT-yellow.svg)\nSome text <img src=\"local.svg\" class=\"img\">"
-    md_file = dummy_files["dir"] / "test_svg.md"
-    md_file.write_text(md_content, encoding="utf-8")
-    
-    # We pass in a temporary directory for outputs
-    tmp_out = dummy_files["dir"] / "tmp_preprocess"
-    tmp_out.mkdir(exist_ok=True)
-    
-    # Process the file
-    res_path = _preprocess_svgs(md_file, tmp_out, "md")
-    
-    # It should return a new preprocessed path
-    assert res_path != md_file
-    assert res_path.exists()
-    
-    new_content = res_path.read_text(encoding="utf-8")
-    # Verify that the image was converted to a standard hyperlink/anchor
-    assert "![License]" not in new_content
-    assert "[License](https://img.shields.io/badge/License-MIT-yellow.svg)" in new_content
-    assert "<img" not in new_content
-    assert '<a href="local.svg">[SVG Image]</a>' in new_content
+    assert report.success, report.error
+    assert "Hello World" in (dummy_files["dir"] / "doc.html").read_text(encoding="utf-8")
+    assert any(first in w for w in report.warnings)
 
 
 def test_vtracer_vectorization(dummy_files):
@@ -171,34 +117,37 @@ f 3 7 8 4
 f 5 1 4 8
 """
 
-def test_models_3d_conversion(dummy_files):
-    from morph.converters.models_3d import _3d_to_3d
-    
+def test_obj_to_glb(dummy_files):
+    trimesh = pytest.importorskip("trimesh")
+    from morph.converters.models_3d import _with_trimesh
+
     obj_in = dummy_files["dir"] / "cube.obj"
     obj_in.write_text(CUBE_OBJ, encoding="utf-8")
     glb_out = dummy_files["dir"] / "cube.glb"
-    
-    result = _3d_to_3d(obj_in, glb_out)
-    
-    assert result.output.exists()
-    assert result.output.stat().st_size > 0
+
+    _with_trimesh(obj_in, glb_out, src="obj", dst="glb")
+
+    assert trimesh.load(glb_out, force="mesh").extents.tolist() == [2, 2, 2]
 
 
-def test_models_3d_to_image(dummy_files):
-    from morph.converters.models_3d import _3d_to_image
-    
+def test_obj_to_image_draws_the_model(dummy_files):
+    pytest.importorskip("trimesh")
+    from PIL import Image
+    from morph.converters.models_3d import _simple_render
+
     obj_in = dummy_files["dir"] / "cube.obj"
     obj_in.write_text(CUBE_OBJ, encoding="utf-8")
     png_out = dummy_files["dir"] / "cube.png"
-    
-    result = _3d_to_image(obj_in, png_out)
-    
-    assert result.output.exists()
-    assert result.output.stat().st_size > 0
+
+    _simple_render(obj_in, png_out, src="obj", size=200)
+
+    with Image.open(png_out) as img:
+        assert len(img.convert("RGB").getcolors(maxcolors=40000)) > 2
 
 
 def test_gtk3_dependency_check(mocker):
     from morph.deps import check
+    mocker.patch("morph.deps.platform.system", return_value="Windows")
     
     # 1. Mock ctypes.util.find_library to return a path (meaning installed)
     mock_find = mocker.patch("ctypes.util.find_library", return_value="some_gobject_lib")

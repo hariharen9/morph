@@ -198,38 +198,22 @@ def strip_metadata(input_path: Path, output_path: Path) -> dict:
             _atomic_save_pdf(doc, output_path, garbage=4, deflate=True)
         return {"output": output_path, "kind": "pdf", "had_metadata": had_meta}
 
-    # Image metadata stripping via Pillow (preserves oriented pixels only)
-    from PIL import Image, ImageOps
+    # Re-encode through the image converter, which keeps animation, palette, transparency and colours.
+    from .converters.images import FORMATS, _image_convert, open_image
+    from .formats import detect_format
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with Image.open(input_path) as raw:
+    dst = detect_format(output_path)
+    if dst not in FORMATS:
+        raise ValueError(f"Metadata can be removed from pictures and PDFs, not from .{ext} files.")
+    with open_image(input_path) as raw:
         had_exif = bool(raw.getexif()) or bool(raw.info.get("exif")) or bool(raw.info.get("xmp"))
-        oriented = ImageOps.exif_transpose(raw)
-        clean = Image.new(oriented.mode, oriented.size)
-        pixels = oriented.get_flattened_data() if hasattr(oriented, "get_flattened_data") else oriented.getdata()
-        clean.putdata(list(pixels))
-
-        dst_ext = output_path.suffix.lower().lstrip(".")
-        fmt_map = {
-            "jpg": "JPEG", "jpeg": "JPEG", "png": "PNG", "webp": "WEBP",
-            "bmp": "BMP", "tiff": "TIFF", "tif": "TIFF", "gif": "GIF",
-            "avif": "AVIF", "heic": "HEIF",
-        }
-        pil_fmt = fmt_map.get(dst_ext, oriented.format or "PNG")
-        if pil_fmt in ("JPEG", "BMP") and clean.mode in ("RGBA", "LA", "P"):
-            rgba = clean.convert("RGBA")
-            bg = Image.new("RGB", rgba.size, (255, 255, 255))
-            bg.paste(rgba, mask=rgba.split()[-1])
-            clean = bg
-
-        fd, tmp_name = tempfile.mkstemp(prefix=".morph_tmp_", suffix=output_path.suffix, dir=str(output_path.parent))
-        os.close(fd)
-        tmp_path = Path(tmp_name)
-        try:
-            clean.save(str(tmp_path), format=pil_fmt)
-            os.replace(str(tmp_path), str(output_path))
-        except Exception:
-            tmp_path.unlink(missing_ok=True)
-            raise
-
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".morph_tmp_", suffix=output_path.suffix, dir=str(output_path.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        _image_convert(input_path, tmp_path, dst=dst, strip=True)
+        os.replace(str(tmp_path), str(output_path))
+    finally:
+        tmp_path.unlink(missing_ok=True)
     return {"output": output_path, "kind": "image", "had_metadata": had_exif}

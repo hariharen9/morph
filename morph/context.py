@@ -12,8 +12,13 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import shlex
+import threading
 from dataclasses import dataclass, field
 from typing import Callable, Iterator, Optional, Sequence
+
+
+class InputProblem(ValueError):
+    """The input or an option is the problem, so trying another converter cannot help."""
 
 
 @dataclass
@@ -22,6 +27,7 @@ class HopContext:
     warnings: list[str] = field(default_factory=list)
     on_command: Optional[Callable[[str], None]] = None
     on_warning: Optional[Callable[[str], None]] = None
+    cancel_event: Optional[threading.Event] = None
 
 
 _current_ctx: contextvars.ContextVar[Optional[HopContext]] = contextvars.ContextVar(
@@ -51,9 +57,10 @@ def hop_context(
     *,
     on_command: Optional[Callable[[str], None]] = None,
     on_warning: Optional[Callable[[str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> Iterator[HopContext]:
     """Activate a fresh HopContext for the duration of a converter call."""
-    ctx = HopContext(on_command=on_command, on_warning=on_warning)
+    ctx = HopContext(on_command=on_command, on_warning=on_warning, cancel_event=cancel_event)
     token = _current_ctx.set(ctx)
     try:
         yield ctx
@@ -63,6 +70,12 @@ def hop_context(
 
 def get_context() -> Optional[HopContext]:
     return _current_ctx.get()
+
+
+def is_cancelled() -> bool:
+    """True when the user asked to stop the running conversion."""
+    ctx = _current_ctx.get()
+    return bool(ctx and ctx.cancel_event and ctx.cancel_event.is_set())
 
 
 def record_command(cmd: Sequence[str] | str) -> None:

@@ -9,6 +9,7 @@ route, backends, warnings, commands, timing, output mtimes, and status.
 from __future__ import annotations
 
 import json
+import shutil
 import threading
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -16,7 +17,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-HISTORY_FILE = Path.home() / ".morph_history.jsonl"
+from .config import home_dir
+
+HISTORY_FILE = home_dir() / ".morph_history.jsonl"
 _LOCK = threading.Lock()
 
 
@@ -224,9 +227,73 @@ def plan_undo(entries: list[HistoryEntry]) -> dict[str, list[Path]]:
     }
 
 
+_MAX_BACKUP_BYTES = 512 * 1024 * 1024
+_MAX_BACKUPS = 500
+
+
+def _backup_dir() -> Path:
+    return HISTORY_FILE.parent / ".morph_backups"
+
+
+def backup_file(path: Path) -> Optional[Path]:
+    """Keep a copy of a file that is about to be overwritten, so undo can restore it."""
+    try:
+        if not path.is_file() or path.stat().st_size > _MAX_BACKUP_BYTES:
+            return None
+        root = _backup_dir()
+        slot = root / f"{datetime.now():%Y%m%d%H%M%S%f}-{uuid.uuid4().hex[:4]}"
+        slot.mkdir(parents=True)
+        shutil.copy2(path, slot / path.name)
+        for old in sorted(d for d in root.iterdir() if d.is_dir())[:-_MAX_BACKUPS]:
+            shutil.rmtree(old, ignore_errors=True)
+        return slot / path.name
+    except OSError:
+        return None
+
+
+@dataclass
+class UndoResult:
+    entries: list[HistoryEntry] = field(default_factory=list)
+    deleted: list[Path] = field(default_factory=list)
+    restored: list[Path] = field(default_factory=list)
+    kept_modified: list[Path] = field(default_factory=list)
+    protected: list[Path] = field(default_factory=list)
+    failed: list[Path] = field(default_factory=list)
+
+
+def undo_last(*, include_modified: bool = False) -> UndoResult:
+    """Undo the last operation: delete what it created and restore what it overwrote."""
+    entries = peek_last_operation()
+    result = UndoResult(entries=entries)
+    if not entries:
+        return result
+    plan = plan_undo(entries)
+    result.protected = plan["protected"]
+    result.kept_modified = [] if include_modified else plan["modified"]
+    backups: dict[str, str] = {}
+    for e in entries:
+        backups.update(e.extra.get("backups") or {})
+    for p in plan["deletable"] + (plan["modified"] if include_modified else []):
+        try:
+            p.unlink(missing_ok=True)
+            if p.parent.name.endswith("_media") and not any(p.parent.iterdir()):
+                p.parent.rmdir()
+            backup = Path(backups[str(p)]) if str(p) in backups else None
+            if backup and backup.is_file():
+                shutil.move(str(backup), str(p))
+                result.restored.append(p)
+            else:
+                result.deleted.append(p)
+        except OSError:
+            result.failed.append(p)
+    pop_last_operation()
+    return result
+
+
 def clear() -> bool:
     """Delete the history file. Returns True if it existed."""
     with _LOCK:
+        shutil.rmtree(_backup_dir(), ignore_errors=True)
         if HISTORY_FILE.exists():
             HISTORY_FILE.unlink()
             return True

@@ -1,17 +1,8 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_submodules
 
-converter_imports = collect_submodules('morph.converters')
-hidden = converter_imports + [
-    'morph.config',
-    'morph.context',
-    'morph.engine',
-    'morph.doc_tools',
-    'morph.os_integration',
-    'morph.ui_helpers',
-    'morph.tui',
-    'morph.gui',
-]
+# Converters and heavy libraries are imported on demand, so PyInstaller cannot see them by itself.
+hidden = collect_submodules('morph')
 
 a = Analysis(
     ['morph_entry.py'],

@@ -7,17 +7,20 @@ Two extraction engines are available for URL → Markdown/text:
   markdownify           — structure-preserving HTML→MD; better for docs sites,
                           tables, and pages trafilatura mangles.
 
-Use --engine markdownify to switch engines on any url→md or html→md route.
+Use --engine markdownify to switch engines on url→md.
 """
 
 from __future__ import annotations
 
+import html as html_lib
+import re
 from pathlib import Path
 
-import trafilatura
-
 from ..context import record_command, record_warning
+from ..lazy import lazy
 from ..registry import ConversionResult, OptionSpec, register
+
+trafilatura = lazy("trafilatura")
 
 _ENGINE_OPT = OptionSpec(
     "engine", ("--engine",),
@@ -34,13 +37,15 @@ _JS_OPT = OptionSpec(
 
 def _markdownify_html(html: str) -> str:
     try:
-        import markdownify
+        import markdownify  # noqa: F401
     except ImportError:
         raise RuntimeError(
             "markdownify is required for --engine markdownify.\n"
             "Install it with: pip install markdownify"
         )
-    return markdownify.markdownify(html, heading_style="ATX", strip=["script", "style"])
+    from .text import clean_markdown
+
+    return clean_markdown(html)
 
 
 def _fetch_static(url: str, output_format: str) -> str:
@@ -52,6 +57,12 @@ def _fetch_static(url: str, output_format: str) -> str:
         return downloaded
 
     result = trafilatura.extract(downloaded, output_format=output_format)
+    if not result and output_format in ("markdown", "txt"):
+        # Not an article (a landing page, a listing): keep the whole page instead of failing.
+        from .text import clean_markdown, html_to_text
+
+        record_warning("No article found on the page, so the whole page was converted.")
+        result = clean_markdown(downloaded) if output_format == "markdown" else html_to_text(downloaded)
     if not result:
         raise RuntimeError(f"Failed to extract content from {url} (it might be empty or a captcha)")
     return result
@@ -85,7 +96,7 @@ def _fetch_dynamic(url: str, output_format: str) -> str:
     return content
 
 
-@register("url", "md", backend="trafilatura", family="web",
+@register("url", "md", backend="trafilatura", family="web", lossiness="metadata_loss",
           description="url -> md (clean article)",
           options=[_ENGINE_OPT, _JS_OPT])
 def url_to_md(input_path: str | Path, output_path: Path, **options) -> ConversionResult:
@@ -105,7 +116,7 @@ def url_to_md(input_path: str | Path, output_path: Path, **options) -> Conversio
     return ConversionResult(output=output_path)
 
 
-@register("url", "txt", backend="trafilatura", family="web",
+@register("url", "txt", backend="trafilatura", family="web", lossiness="metadata_loss",
           description="url -> txt (clean article)",
           options=[_JS_OPT])
 def url_to_txt(input_path: str | Path, output_path: Path, **options) -> ConversionResult:
@@ -139,34 +150,8 @@ def url_to_html(input_path: str | Path, output_path: Path, **options) -> Convers
     use_js = bool(options.get("js", False))
     record_command(["crawl4ai" if use_js else "trafilatura", url, str(output_path)])
     content = _fetch_dynamic(url, "html_raw") if use_js else _fetch_static(url, "html_raw")
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(content, encoding="utf-8")
-    return ConversionResult(output=output_path)
-
-
-# ── html → md  (local HTML file → Markdown, with engine choice) ──────────
-
-@register("html", "md", backend="markdownify",
-          family="document",
-          description="html -> md (structure-preserving, markdownify)",
-          options=[_ENGINE_OPT],
-          priority=20)
-def html_to_md(input_path: Path, output_path: Path, **options) -> ConversionResult:
-    """Convert a local HTML file to Markdown.
-
-    Default engine is markdownify (preserves tables, headings, code blocks
-    faithfully). Pass --engine trafilatura for article-style boilerplate removal.
-    """
-    engine = options.get("engine", "markdownify")
-    html = input_path.read_text(encoding="utf-8", errors="replace")
-
-    if engine == "trafilatura":
-        content = trafilatura.extract(html, output_format="markdown") or ""
-        if not content:
-            record_warning("trafilatura extracted empty content; try --engine markdownify.")
-    else:
-        content = _markdownify_html(html)
-
+    if "<base " not in content.lower():  # so images and styles still load from the site
+        content = re.sub(r"(<head[^>]*>)", lambda m: f'{m.group(1)}<base href="{html_lib.escape(url)}">', content, count=1, flags=re.I)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(content, encoding="utf-8")
     return ConversionResult(output=output_path)

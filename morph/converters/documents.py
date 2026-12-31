@@ -1,283 +1,267 @@
 """
-converters/documents.py — document family, powered by pandoc.
+converters/documents.py — word-processing and markup formats, via pandoc.
 
-Pandoc already handles most-to-most conversion natively in a single command
-(pandoc understands both the source and target format directly), so instead
-of writing one function per format pair we generate every valid (src, dst)
-edge from one shared FORMATS table and one shared _pandoc_convert() function.
-
-PDF is output-only: pandoc can't reliably *read* PDFs back into structured
-text, so "pdf" only ever appears as a destination here.
+PDF output goes through HTML with morph's own page design, rendered by
+WeasyPrint. That handles any language, wide tables and images without a LaTeX
+installation. LaTeX is still used for .tex files and for documents with maths.
 """
 
 from __future__ import annotations
 
 import re
-import shutil
-import subprocess
+import tempfile
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
-from ..context import record_command, record_warning
+from .. import deps
+from ..context import InputProblem, record_warning
+from ..proc import ToolError, error_tail, run_tool, run_worker
 from ..registry import ConversionResult, OptionSpec, register
 
-# format id -> (pandoc reader name or None if input unsupported, pandoc writer name, default extension)
-FORMATS: dict[str, dict] = {
-    "md":     {"read": "markdown",  "write": "markdown", "ext": "md"},
-    "html":   {"read": "html",      "write": "html",     "ext": "html"},
-    "docx":   {"read": "docx",      "write": "docx",     "ext": "docx"},
-    "odt":    {"read": "odt",       "write": "odt",      "ext": "odt"},
-    "rtf":    {"read": "rtf",       "write": "rtf",      "ext": "rtf"},
-    "epub":   {"read": "epub",      "write": "epub",     "ext": "epub"},
-    "latex":  {"read": "latex",     "write": "latex",    "ext": "tex"},
-    "rst":    {"read": "rst",       "write": "rst",      "ext": "rst"},
-    "txt":    {"read": "markdown",  "write": "plain",    "ext": "txt"},
-    "pdf":    {"read": None,        "write": "pdf",      "ext": "pdf"},
-    "ipynb":  {"read": "ipynb",     "write": "ipynb",    "ext": "ipynb"},
-    "pptx":   {"read": "pptx",      "write": "pptx",     "ext": "pptx"},
-    "adoc":   {"read": "asciidoc",  "write": "asciidoc", "ext": "adoc"},
-    "org":    {"read": "org",       "write": "org",      "ext": "org"},
-    "opml":   {"read": "opml",      "write": "opml",     "ext": "opml"},
-    "man":    {"read": "man",       "write": "man",      "ext": "man"},
+# format id -> (pandoc reader, pandoc writer)
+FORMATS: dict[str, tuple[Optional[str], Optional[str]]] = {
+    "md": ("markdown+lists_without_preceding_blankline+autolink_bare_uris+emoji", "gfm"),
+    "html": ("html", "html5"), "docx": ("docx", "docx"), "odt": ("odt", "odt"), "rtf": ("rtf", "rtf"),
+    "epub": ("epub", "epub3"), "fb2": ("fb2", "fb2"), "latex": ("latex", "latex"), "typst": ("typst", "typst"),
+    "rst": ("rst", "rst"), "adoc": ("asciidoc", "asciidoc"), "org": ("org", "org"), "opml": ("opml", "opml"),
+    "man": ("man", "man"), "ipynb": ("ipynb", "ipynb"), "pptx": ("pptx", "pptx"), "docbook": ("docbook", "docbook5"),
+    "mediawiki": ("mediawiki", "mediawiki"), "textile": ("textile", "textile"), "jira": ("jira", "jira"),
+    "txt": (None, "plain"), "slides": (None, "revealjs"),
 }
-
-# tried in order; first one found on PATH is used
-_PDF_ENGINES = ["xelatex", "pdflatex", "wkhtmltopdf", "weasyprint", "tectonic"]
-
-
-def _available_pdf_engines() -> list[str]:
-    """All PDF engines that are actually on PATH, in preference order.
-
-    Being on PATH doesn't guarantee an engine works (e.g. a LaTeX install
-    missing packages like lmodern.sty still puts xelatex on PATH but fails
-    at render time) — see _pandoc_convert's fallback loop for how that's
-    handled.
-    """
-    engines = []
-    for e in _PDF_ENGINES:
-        if e == "weasyprint":
-            try:
-                import weasyprint
-            except (ImportError, OSError):
-                continue
-        if shutil.which(e):
-            engines.append(e)
-    return engines
+# Targets whose images are written next to the file instead of inside it.
+_LINKS_MEDIA = {"md", "rst", "adoc", "org", "latex", "typst", "mediawiki", "textile", "jira"}
+# Reading these keeps the text but not the look, or writing them forces a new layout.
+_WEAK_SOURCE = {"pptx", "man", "opml"}
+_WEAK_TARGET = {"txt": "structural_loss", "opml": "structural_loss", "man": "metadata_loss", "jira": "metadata_loss",
+                "pptx": "metadata_loss", "slides": "metadata_loss", "ipynb": "metadata_loss"}
 
 
-def _run_pandoc(input_path: Path, output_path: Path, *, src_fmt: str, dst_fmt: str,
-                 dst: str, engine: Optional[str], extra_args: Optional[list[str]]) -> subprocess.CompletedProcess:
-    cmd = ["pandoc", str(input_path), "-f", src_fmt, "-t", dst_fmt, "-o", str(output_path)]
-    if dst not in ("pdf", "txt"):
-        cmd.append("--standalone")
-    if engine:
-        cmd += ["--pdf-engine", engine]
-    if extra_args:
-        cmd += extra_args
-    record_command(cmd)
+def _pandoc(input_path: Path, output_path: Path, reader: str, writer: str, dst: str, *extra: str) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
+    source = input_path.resolve()
+    target = output_path.resolve()
+    cmd = ["pandoc", str(source), "-f", reader, "-t", writer, "-o", str(target), "--wrap=none",
+           f"--resource-path={source.parent}", *extra]
+    if dst not in ("txt",):
+        cmd.append("--standalone")
+    if dst in ("html", "slides"):
+        cmd.append("--embed-resources")
+    if dst in _LINKS_MEDIA:
+        cmd.append(f"--extract-media={target.stem}_media")
+    if dst in ("html", "epub", "slides"):
+        cmd += ["--metadata", f"pagetitle={input_path.stem}"]
+    if dst == "epub":
+        cmd += ["--metadata", f"title={input_path.stem}"]
+    result = run_tool(cmd, name="pandoc", cwd=target.parent, timeout=600, check=False)
+    if result.returncode != 0:
+        message = error_tail(result.stderr) or f"exit code {result.returncode}"
+        raise ToolError(f"pandoc failed: {message}")
+    missing = re.findall(r"Could not fetch resource (\S+)", result.stderr)
+    if missing:
+        record_warning(f"{len(missing)} image(s) could not be found and were left out: {', '.join(missing[:3])}")
 
 
-def _preprocess_svgs(input_path: Path, tmpdir: Path, src: str) -> Path:
-    if src not in ("md", "html", "txt"):
-        return input_path
+def _convert(input_path: Path, output_path: Path, *, src: str, dst: str, toc: bool = False,
+             template: Optional[str] = None, **_: Any) -> ConversionResult:
+    reader, writer = FORMATS[src][0], FORMATS[dst][1]
+    assert reader and writer
+    extra = ["--toc"] if toc else []
+    if template:
+        extra.append(f"--reference-doc={Path(template).resolve()}")
+    if dst == "html":
+        from .text import PAGE_CSS
 
-    try:
-        content = input_path.read_text(encoding="utf-8", errors="replace")
-    except Exception:
-        return input_path
-
-    import re
-    import hashlib
-    import urllib.request
-
-    try:
-        import cairosvg
-        # Trigger DLL loading immediately to verify if C libraries are functional
-        cairosvg.svg2pdf(bytestring=b"<svg></svg>")
-        has_cairo = True
-    except Exception:
-        has_cairo = False
-
-    converted_cache: dict[str, Path] = {}
-    modified = False
-
-    def get_converted_pdf(img_src: str) -> Optional[str]:
-        if not has_cairo:
-            return None
-
-        if img_src in converted_cache:
-            return converted_cache[img_src].as_posix()
-
-        # Generate a stable filename based on the hash of the image source
-        src_hash = hashlib.md5(img_src.encode("utf-8")).hexdigest()
-        pdf_path = tmpdir / f"svg_img_{src_hash}.pdf"
-
-        try:
-            is_url = img_src.startswith(("http://", "https://"))
-            if is_url:
-                req = urllib.request.Request(
-                    img_src,
-                    headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Antigravity/1.0'}
-                )
-                with urllib.request.urlopen(req, timeout=10) as response:
-                    svg_bytes = response.read()
-                cairosvg.svg2pdf(bytestring=svg_bytes, write_to=str(pdf_path))
-            else:
-                # Local file: resolve relative to input_path's parent directory
-                local_path = (input_path.parent / img_src).resolve()
-                if not local_path.exists():
-                    # Try directly as absolute or relative path
-                    local_path = Path(img_src).resolve()
-                if local_path.exists():
-                    cairosvg.svg2pdf(url=str(local_path), write_to=str(pdf_path))
-                else:
-                    return None
-
-            if pdf_path.exists() and pdf_path.stat().st_size > 0:
-                converted_cache[img_src] = pdf_path
-                return pdf_path.as_posix()
-        except Exception:
-            pass
-
-        return None
-
-    # Replace markdown images: ![alt](img.svg)
-    def md_repl(match):
-        nonlocal modified
-        prefix, img_src, suffix = match.groups()
-        pdf_url = get_converted_pdf(img_src)
-        if pdf_url:
-            modified = True
-            return f"{prefix}{pdf_url}{suffix}"
-        else:
-            # Convert image inclusion to a standard hyperlink to avoid LaTeX error
-            modified = True
-            record_warning(f"SVG image could not be rasterized; converted to link: {img_src}")
-            link_prefix = prefix.lstrip("!")
-            return f"{link_prefix}{img_src}{suffix}"
-
-    md_pattern = re.compile(r'(!\[.*?\]\()([^)]*?\.svg(?:[?#][^)]*)?)(\))', re.IGNORECASE)
-    content = md_pattern.sub(md_repl, content)
-
-    # Replace HTML images: <img src="img.svg" ...>
-    def html_repl(match):
-        nonlocal modified
-        prefix, img_src, suffix = match.groups()
-        pdf_url = get_converted_pdf(img_src)
-        if pdf_url:
-            modified = True
-            return f"{prefix}{pdf_url}{suffix}"
-        else:
-            modified = True
-            record_warning(f"SVG <img> could not be rasterized; converted to link: {img_src}")
-            return f'<a href="{img_src}">[SVG Image]</a>'
-
-    html_pattern = re.compile(r'(<img\s+[^>]*src=["\'])([^"\']+\.svg(?:[?#][^"\']*)?)(["\'])', re.IGNORECASE)
-    content = html_pattern.sub(html_repl, content)
-
-    if modified:
-        temp_input = tmpdir / f"preprocessed_{input_path.name}"
-        temp_input.write_text(content, encoding="utf-8")
-        return temp_input
-
-    return input_path
+        with tempfile.TemporaryDirectory() as tmp:
+            style = Path(tmp) / "style.html"
+            style.write_text(f"<style>{PAGE_CSS}</style>", encoding="utf-8")
+            _pandoc(input_path, output_path, reader, writer, dst, "--mathml", "-V", "document-css=false",
+                    f"--include-in-header={style}", *extra)
+    else:
+        _pandoc(input_path, output_path, reader, writer, dst, *extra)
+    return ConversionResult(output=output_path)
 
 
-def _pandoc_convert(input_path: Path, output_path: Path, *, src: str, dst: str,
-                     pdf_engine: Optional[str] = None, extra_args: Optional[list[str]] = None,
-                     **_options) -> ConversionResult:
-    src_fmt = FORMATS[src]["read"]
-    dst_fmt = FORMATS[dst]["write"]
+# ── PDF ──────────────────────────────────────────────────────────────────────
 
-    if dst != "pdf":
-        result = _run_pandoc(input_path, output_path, src_fmt=src_fmt, dst_fmt=dst_fmt,
-                              dst=dst, engine=None, extra_args=extra_args)
-        if result.returncode != 0:
-            raise RuntimeError(f"pandoc failed:\n{result.stderr.strip()}")
-        return ConversionResult(output=output_path)
-
-    # PDF: being on PATH doesn't mean an engine actually works (e.g. a LaTeX
-    # install missing lmodern.sty still resolves xelatex on PATH but fails at
-    # render time), so if the user didn't force one, try every available
-    # engine in preference order and only give up once they've all failed.
-    candidates = [pdf_engine] if pdf_engine else _available_pdf_engines()
-    if not candidates:
-        raise RuntimeError(
-            "No PDF engine found. Install one of: xelatex, pdflatex, wkhtmltopdf, "
-            "weasyprint, tectonic (morph can install wkhtmltopdf for you)."
-        )
-
-    errors: list[str] = []
-    import tempfile
-    with tempfile.TemporaryDirectory() as pdftmp:
-        preprocessed_input = _preprocess_svgs(input_path, Path(pdftmp), src)
-        for engine in candidates:
-            result = _run_pandoc(preprocessed_input, output_path, src_fmt=src_fmt, dst_fmt=dst_fmt,
-                                  dst=dst, engine=engine, extra_args=extra_args)
-            if result.returncode == 0:
-                if errors:
-                    record_warning(f"PDF engine fallback succeeded with '{engine}' after prior failure(s).")
-                return ConversionResult(output=output_path, pages=_count_pdf_pages(output_path),
-                                         extra={"pdf_engine": engine})
-            stderr_text = result.stderr.decode("utf-8", errors="replace") if isinstance(result.stderr, bytes) else (result.stderr or "")
-            last_line = stderr_text.strip().splitlines()[-1] if stderr_text.strip() else "failed"
-            errors.append(f"  {engine}: {last_line}")
-            record_warning(f"PDF engine '{engine}' failed: {last_line}")
-
-    raise RuntimeError(
-        f"All available PDF engines failed ({', '.join(candidates)}):\n" + "\n".join(errors)
-    )
-
-
-def _count_pdf_pages(pdf_path: Path) -> Optional[int]:
+def count_pages(pdf: Path) -> Optional[int]:
     try:
         import fitz
-        with fitz.open(str(pdf_path)) as doc:
-            if len(doc) > 0:
-                return len(doc)
-    except Exception:
-        pass
-    try:
-        raw = pdf_path.read_bytes()
-        matches = re.findall(rb"/Type\s*/Page(?!s)\b", raw)
-        return len(matches) or None
+
+        with fitz.open(str(pdf)) as doc:
+            return len(doc) or None
     except Exception:
         return None
 
 
-def _make_converter(src: str, dst: str):
-    def _convert(input_path: Path, output_path: Path, **options) -> ConversionResult:
-        return _pandoc_convert(input_path, output_path, src=src, dst=dst, **options)
-    _convert.__name__ = f"convert_{src}_to_{dst}"
-    return _convert
+def html_to_pdf(input_path: Path, output_path: Path, *, base_url: Optional[str] = None, stylesheets: Optional[str] = None,
+                presentational_hints: bool = False, page_size: Optional[str] = None, **_: Any) -> ConversionResult:
+    """Render HTML with WeasyPrint, in a worker so its native libraries can't take morph down."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if stylesheets and not Path(stylesheets).is_file():
+        raise InputProblem(f"Stylesheet not found: {stylesheets}")
+    run_worker("weasyprint", {
+        "input": str(input_path.resolve()), "output": str(output_path.resolve()),
+        "base_url": base_url or input_path.resolve().parent.as_uri() + "/",
+        "stylesheet": str(Path(stylesheets).resolve()) if stylesheets else None,
+        "hints": presentational_hints,
+        "css": f"@page {{ size: {page_size} }}" if page_size else None,
+    }, timeout=600)
+    return ConversionResult(output=output_path, pages=count_pages(output_path))
 
 
-_PDF_OPTIONS = [
-    OptionSpec("pdf_engine", ("--pdf-engine",),
-               "Force a specific PDF engine (xelatex, pdflatex, wkhtmltopdf, weasyprint, tectonic). "
-               "Default: try each available one until one works."),
+def _to_pdf(input_path: Path, output_path: Path, *, src: str, toc: bool = False, page_size: Optional[str] = None,
+            **_: Any) -> ConversionResult:
+    with tempfile.TemporaryDirectory() as tmp:
+        page = Path(tmp) / f"{input_path.stem}.html"
+        _convert(input_path, page, src=src, dst="html", toc=toc)
+        if deps.latex_engine() and re.search(r"<math[ >]", page.read_text(encoding="utf-8", errors="ignore")):
+            try:
+                return _latex_pdf(input_path, output_path, src=src)
+            except ToolError as exc:
+                record_warning(f"LaTeX could not typeset the formulas ({str(exc).splitlines()[-1][:100]}); they may look rough.")
+        return html_to_pdf(page, output_path, page_size=page_size)
+
+
+def _latex_args(engine: str) -> list[str]:
+    path = deps.find_binary(engine) or ""
+    # MiKTeX would otherwise open a dialog asking to download missing packages.
+    return ["-disable-installer"] if "miktex" in path.lower() and engine != "tectonic" else []
+
+
+def _latex_pdf(input_path: Path, output_path: Path, *, src: str, pdf_engine: Optional[str] = None, **_: Any) -> ConversionResult:
+    """Pandoc's classic route: document → LaTeX → PDF."""
+    engine = pdf_engine or deps.latex_engine()
+    if not engine:
+        raise ToolError("No LaTeX engine is installed.")
+    reader = FORMATS[src][0]
+    assert reader
+    options = [f"--pdf-engine-opt={a}" for a in _latex_args(engine)]
+    _pandoc(input_path, output_path, reader, "pdf", "pdf", f"--pdf-engine={engine}", "-V", "geometry:margin=2.2cm",
+            "-V", "colorlinks=true", *options)
+    return ConversionResult(output=output_path, pages=count_pages(output_path), extra={"pdf_engine": engine})
+
+
+def _compile_tex(input_path: Path, output_path: Path, **_: Any) -> ConversionResult:
+    """Typeset a real .tex document exactly as written."""
+    engine = deps.latex_engine()
+    assert engine
+    source = input_path.read_text(encoding="utf-8", errors="replace")
+    if "\\begin{document}" not in source:
+        raise ToolError("not a complete LaTeX document")
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        if engine == "tectonic":
+            run_tool([engine, "-o", tmp, str(input_path.resolve())], cwd=input_path.resolve().parent)
+        else:
+            cmd = [engine, "-interaction=nonstopmode", "-halt-on-error", "-no-shell-escape", *_latex_args(engine),
+                   f"-output-directory={tmp}", "-jobname=out", str(input_path.resolve())]
+            passes = 2 if re.search(r"\\(ref|cite|tableofcontents|label)\b", source) else 1
+            for _i in range(passes):
+                result = run_tool(cmd, cwd=input_path.resolve().parent, timeout=240, check=False)
+                if result.returncode != 0:
+                    errors = [ln for ln in result.stdout.splitlines() if ln.startswith("!")]
+                    raise ToolError(f"{engine} failed: {errors[0] if errors else error_tail(result.stdout)}")
+        built = next(Path(tmp).glob("*.pdf"), None)
+        if built is None:
+            raise ToolError(f"{engine} produced no PDF")
+        output_path.write_bytes(built.read_bytes())
+    return ConversionResult(output=output_path, pages=count_pages(output_path))
+
+
+# ── browser rendering (Chrome / Edge) ────────────────────────────────────────
+
+def _browser(target: str, *args: str) -> None:
+    exe = deps.browser_path()
+    assert exe
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as profile:
+        run_tool([exe, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--hide-scrollbars",
+                  "--disable-extensions", f"--user-data-dir={profile}", "--virtual-time-budget=8000", *args, target],
+                 name="browser", timeout=120)
+
+
+def _browser_ref(source: Path | str) -> str:
+    return source if isinstance(source, str) else source.resolve().as_uri()
+
+
+def _browser_pdf(source: Path | str, output_path: Path, **_: Any) -> ConversionResult:
+    _browser(_browser_ref(source), f"--print-to-pdf={output_path.resolve()}", "--no-pdf-header-footer")
+    return ConversionResult(output=output_path, pages=count_pages(output_path))
+
+
+def _browser_png(source: Path | str, output_path: Path, *, width: int = 1280, height: int = 6000, **_: Any) -> ConversionResult:
+    from PIL import Image, ImageChops
+
+    _browser(_browser_ref(source), f"--screenshot={output_path.resolve()}", f"--window-size={width},{height}")
+    if not output_path.exists():
+        raise ToolError("the browser took no screenshot")
+    with Image.open(output_path) as img:
+        shot = img.convert("RGB")
+    # The page rarely fills the window: cut the empty area below it.
+    blank = Image.new("RGB", shot.size, shot.getpixel((0, shot.height - 1)))
+    box = ImageChops.difference(shot, blank).getbbox()
+    if box:
+        shot.crop((0, 0, shot.width, min(shot.height, box[3] + 24))).save(output_path, "PNG")
+    return ConversionResult(output=output_path)
+
+
+# ── registration ─────────────────────────────────────────────────────────────
+
+_TOC = OptionSpec("toc", ("--toc",), "Add a table of contents.", default=False, action="store_true")
+_PAGE = OptionSpec("page_size", ("--page-size",), "Paper size, e.g. 'A4', 'Letter' or 'A4 landscape'. Default: A4.")
+_TEMPLATE = OptionSpec("template", ("--template",), "Word/ODT/PowerPoint file whose styles to copy.")
+_ENGINE = OptionSpec("pdf_engine", ("--pdf-engine",), "LaTeX engine: xelatex, lualatex, pdflatex or tectonic.")
+_HTML_PDF = [
+    OptionSpec("base_url", ("--base-url",), "Base address for relative links. Default: the file's folder."),
+    OptionSpec("stylesheets", ("--stylesheet",), "Extra CSS file to apply before rendering."),
+    OptionSpec("presentational_hints", ("--presentational-hints",), "Respect old-style HTML attributes (bgcolor, width).",
+               default=False, action="store_true"),
+    _PAGE,
 ]
 
-# ── register every valid pandoc pair ────────────────────────────────────────
-for _src, _src_info in FORMATS.items():
-    if _src_info["read"] is None:
-        continue  # pdf: input not supported
-    for _dst, _dst_info in FORMATS.items():
-        if _dst == _src:
+
+def _can_read(reader: str) -> Any:
+    base = re.split(r"[+-]", reader)[0]
+    return lambda: base in deps.pandoc_formats("input")
+
+
+for _src, (_reader, _w) in FORMATS.items():
+    if not _reader:
+        continue
+    for _dst, (_r, _writer) in FORMATS.items():
+        if _dst == _src or not _writer:
             continue
-        caveats = ()
-        if _src == "txt":
-            caveats = ("plain text is parsed via pandoc's markdown reader",)
         register(
-            _src, _dst,
-            backend="pandoc",
-            requires_binary="pandoc",
-            family="document",
+            _src, _dst, backend="pandoc", requires_binary="pandoc", family="document",
             description=f"{_src} → {_dst} (pandoc)",
-            lossy=(_dst in ("txt", "pdf")),  # plain text and pdf drop structure/aren't re-editable
-            options=_PDF_OPTIONS if _dst == "pdf" else [],
-            lossiness="structural_loss" if _dst == "txt" else ("visual_loss" if _dst == "pdf" else "lossless"),
-            caveats=caveats,
-        )(_make_converter(_src, _dst))
+            options=[*([_TOC] if _dst in ("html", "docx", "epub", "odt", "latex") else []),
+                     *([_TEMPLATE] if _dst in ("docx", "odt", "pptx") else [])],
+            lossiness=_WEAK_TARGET.get(_dst) or ("visual_loss" if _src in _WEAK_SOURCE else "lossless"),
+            available=_can_read(_reader) if _src in ("pptx", "adoc", "typst", "docbook") else None,
+            terminal=_dst in ("slides", "ipynb", "opml", "man"),
+        )(lambda i, o, _s=_src, _d=_dst, **opts: _convert(i, o, src=_s, dst=_d, **opts))
+    if _src != "html":
+        register(
+            _src, "pdf", backend="pandoc+weasyprint", requires_binary="pandoc", family="document",
+            description=f"{_src} → pdf (designed pages)", options=[_TOC, _PAGE], lossiness="visual_loss" if _src in _WEAK_SOURCE else "metadata_loss",
+            priority=20, available=lambda: deps._installed_cached("gtk3"),
+        )(lambda i, o, _s=_src, **opts: _to_pdf(i, o, src=_s, **opts))
+    register(
+        _src, "pdf", backend="latex", requires_binary="pandoc", family="document",
+        description=f"{_src} → pdf (typeset with LaTeX)", options=[_ENGINE], lossiness="visual_loss",
+        priority=7, available=lambda: deps.latex_engine() is not None,
+    )(lambda i, o, _s=_src, **opts: _latex_pdf(i, o, src=_s, **opts))
+
+register("latex", "pdf", backend="tex", family="document", description="latex → pdf (typeset as written)", lossiness="lossless",
+         priority=26, available=lambda: deps.latex_engine() is not None)(_compile_tex)
+register("html", "pdf", backend="weasyprint", requires_binary="gtk3", family="document", description="html → pdf (full CSS)",
+         options=_HTML_PDF, priority=25, lossiness="lossless")(html_to_pdf)
+
+_has_browser = lambda: deps.browser_path() is not None  # noqa: E731
+_SHOT = [OptionSpec("width", ("--width",), "Browser window width in pixels.", type=int, default=1280),
+         OptionSpec("height", ("--height",), "Tallest page to capture, in pixels.", type=int, default=6000)]
+register("html", "pdf", backend="browser", family="document", description="html → pdf (Chrome/Edge, runs JavaScript)",
+         priority=15, lossiness="lossless", available=_has_browser)(_browser_pdf)
+register("url", "pdf", backend="browser", family="web", description="web page → pdf (Chrome/Edge)",
+         priority=20, lossiness="metadata_loss", available=_has_browser)(_browser_pdf)
+for _src in ("html", "url"):
+    register(_src, "png", backend="browser", family="web", description="web page → png (full-page screenshot)", intent="render",
+             priority=20, lossiness="visual_loss", available=_has_browser, options=_SHOT)(_browser_png)

@@ -2,8 +2,8 @@
 batch.py — parallel batch conversion powered by morph.engine.
 
 Features:
-  • deterministic route planning per file (`--backend`, `--intent`, `--allow-cross-domain`)
-  • pre-flight output collision detection (e.g. a.png + a.jpg -> a.webp)
+  • one planned route per file, so mixed folders work
+  • outputs that would overwrite each other, or a source file, get distinct names
   • per-route option parsing (not just the first file's route)
   • atomic writes, multi-output tracking, SHA-256 verification, safe history
   • Ctrl+C graceful cancellation & grouped error reporting
@@ -12,6 +12,8 @@ Features:
 from __future__ import annotations
 
 import glob
+import json
+import os
 import threading
 import time
 from collections import Counter
@@ -22,16 +24,18 @@ from pathlib import Path
 from typing import Any, Optional
 
 from rich import box
-from rich.console import Console
+from rich.console import Console, Group
 from rich.live import Live
-from rich.panel import Panel
+from rich.progress_bar import ProgressBar
 from rich.table import Table as RichTable
+from rich.text import Text
 
 from . import config as cfg_mod
 from . import deps
 from . import engine
+from .formats import detect_format, normalize, output_suffix
 from .history import generate_batch_id
-from .registry import ConverterSpec, detect_format, registry
+from .registry import ConverterSpec, registry
 
 
 class JobState(Enum):
@@ -116,13 +120,20 @@ def collect_inputs(
     intent: Optional[str] = None,
     allow_cross_domain: bool = True,
     raw_config: Optional[dict[str, Any]] = None,
+    reprocess: bool = False,
 ) -> list[Job]:
-    """Resolve input patterns/directories into planned Job objects."""
+    """Resolve input patterns/directories into planned Job objects.
+
+    `reprocess` also converts files already in the target format, e.g. to
+    shrink a folder of JPEGs with --quality.
+    """
     raw_files: list[Path] = []
     for pattern in patterns:
         p = Path(pattern)
         if p.is_dir():
-            raw_files.extend(f for f in (p.rglob("*") if recursive else p.iterdir()) if f.is_file())
+            raw_files.extend(sorted(f for f in (p.rglob("*") if recursive else p.iterdir()) if f.is_file() and not f.name.startswith(".")))
+        elif p.is_file():  # before globbing: names like 'photo [1].png' look like patterns
+            raw_files.append(p)
         else:
             expanded = glob.glob(pattern, recursive=recursive)
             raw_files.extend(Path(f) for f in expanded if Path(f).is_file())
@@ -135,17 +146,17 @@ def collect_inputs(
             seen.add(resolved)
             files.append(f)
 
-    target_fmt = target_fmt.lower().lstrip(".")
+    target_fmt = normalize(target_fmt)
     raw_cfg = raw_config if raw_config is not None else cfg_mod.load_raw_config()[0]
     jobs: list[Job] = []
 
     for file in files:
         src_fmt = detect_format(file)
-        if src_fmt == target_fmt:
+        if src_fmt == target_fmt and not (reprocess and registry.direct(src_fmt, src_fmt)):
             jobs.append(Job(
                 input_path=file, output_path=file,
                 src_fmt=src_fmt, dst_fmt=target_fmt, conv_path=[],
-                state=JobState.SKIPPED, error="same format",
+                state=JobState.SKIPPED, error=f"already {target_fmt}",
             ))
             continue
 
@@ -155,6 +166,8 @@ def collect_inputs(
             rename_template=rename_template,
             base_dir=base_dir,
         )
+        if output_path.absolute() == file.absolute():
+            output_path = output_path.with_name(f"{output_path.stem}_new{output_path.suffix}")
 
         plan = engine.plan_conversion(
             file, output_path,
@@ -163,12 +176,13 @@ def collect_inputs(
             allow_cross_domain=allow_cross_domain,
             raw_config=raw_cfg,
             include_alternatives=False,
+            reprocess=reprocess,
         )
         if plan is None:
             jobs.append(Job(
                 input_path=file, output_path=file,
                 src_fmt=src_fmt, dst_fmt=target_fmt, conv_path=[],
-                state=JobState.SKIPPED, error=f"no route from .{src_fmt}",
+                state=JobState.SKIPPED, error=f"{src_fmt or 'this file'} cannot become {target_fmt}",
             ))
             continue
 
@@ -212,6 +226,59 @@ def detect_collisions(jobs: list[Job]) -> dict[Path, list[Job]]:
     return {group[0].output_path: group for group in buckets.values() if len(group) > 1}
 
 
+def separate_outputs(jobs: list[Job]) -> int:
+    """Give outputs that would overwrite each other, or one of the sources, their own names.
+
+    photo.png and photo.jpg both become photo.webp, so they turn into
+    photo_png.webp and photo_jpg.webp. Returns how many were renamed.
+    """
+    def key(p: Path) -> str:
+        return os.path.normcase(os.path.abspath(p))
+
+    sources = {key(j.input_path) for j in jobs}
+    claimed = {key(p) for p, group in detect_collisions(jobs).items()}
+    taken = {key(j.output_path) for j in jobs if j.state == JobState.WAITING}
+    renamed = 0
+    for j in jobs:
+        if j.state != JobState.WAITING or not (key(j.output_path) in claimed or key(j.output_path) in sources):
+            continue
+        stem, suffix = engine._split_name(j.output_path.name)
+        candidate, n = j.output_path.with_name(f"{stem}_{j.src_fmt}{suffix}"), 1
+        while key(candidate) in taken | sources:
+            n += 1
+            candidate = j.output_path.with_name(f"{stem}_{j.src_fmt}_{n}{suffix}")
+        taken.add(key(candidate))
+        j.output_path = candidate
+        if j.plan:
+            j.plan.output_path = candidate
+        renamed += 1
+    return renamed
+
+
+def print_dry_run(jobs: list[Job], target_fmt: str, *, json_out: bool = False, console: Optional[Console] = None) -> None:
+    if json_out:
+        print(json.dumps({
+            "dry_run": True, "target": target_fmt, "collisions": len(detect_collisions(jobs)),
+            "jobs": [{"input": str(j.input_path), "output": str(j.output_path), "state": j.state.value, "error": j.error} for j in jobs],
+        }, indent=2, ensure_ascii=False))
+        return
+    from rich.markup import escape
+
+    from .cli_common import console as default
+
+    console = console or default
+    table = RichTable(box=box.SIMPLE, pad_edge=False)
+    for name in ("File", "Becomes", "Route"):
+        table.add_column(name)
+    for j in jobs:
+        if j.state == JobState.WAITING:
+            table.add_row(escape(str(j.input_path)), escape(str(j.output_path.name)), " → ".join([j.src_fmt] + [s.dst for s in j.conv_path]))
+        else:
+            table.add_row(f"[dim]{escape(str(j.input_path))}[/dim]", "[dim]skipped[/dim]", f"[dim]{j.error}[/dim]")
+    console.print(table)
+    console.print(f"[dim]{sum(j.state == JobState.WAITING for j in jobs)} of {len(jobs)} files would be converted. Nothing was written.[/dim]")
+
+
 def _compute_output(
     input_path: Path,
     target_fmt: str,
@@ -221,18 +288,19 @@ def _compute_output(
     rename_template: Optional[str] = None,
     base_dir: Optional[Path] = None,
 ) -> Path:
-    stem = input_path.stem
+    stem = engine._split_name(input_path.name)[0]
     src_fmt = detect_format(input_path)
+    suffix = output_suffix(target_fmt)
 
     if rename_template:
         try:
-            name = rename_template.format(stem=stem, fmt=target_fmt, src_fmt=src_fmt) + f".{target_fmt}"
+            name = rename_template.format(stem=stem, fmt=target_fmt, src_fmt=src_fmt) + suffix
         except KeyError as exc:
             raise ValueError(
                 f"Invalid --rename variable {exc}. Allowed: {{stem}}, {{fmt}}, {{src_fmt}}."
             ) from exc
     else:
-        name = f"{stem}.{target_fmt}"
+        name = stem + suffix
 
     if out_dir:
         if mirror and base_dir:
@@ -328,79 +396,25 @@ _SYMBOLS = {
     JobState.SKIPPED: "[yellow]⊘[/yellow]",
 }
 
-_STATUS_STYLE = {
-    JobState.WAITING: "dim",
-    JobState.RUNNING: "cyan",
-    JobState.DONE:    "green",
-    JobState.FAILED:  "red",
-    JobState.SKIPPED: "yellow",
-}
-
-
-def _build_display(jobs: list[Job], target_fmt: str, elapsed: float) -> RichTable:
-    done_count = sum(1 for j in jobs if j.state == JobState.DONE)
-    fail_count = sum(1 for j in jobs if j.state == JobState.FAILED)
-    skip_count = sum(1 for j in jobs if j.state == JobState.SKIPPED)
-    total = len(jobs)
-
-    tbl = RichTable(
-        box=box.ROUNDED, border_style="cyan",
-        title=f"morph batch — {total} files → {target_fmt}",
-        title_style="bold cyan",
-        caption=(
-            f"[green]✓ {done_count}[/green]  "
-            f"[red]✗ {fail_count}[/red]  "
-            f"[yellow]⊘ {skip_count}[/yellow]  "
-            f"[dim]⏱ {elapsed:.1f}s[/dim]"
-        ),
-        show_edge=True,
-        pad_edge=True,
-    )
-    tbl.add_column("", width=2, no_wrap=True)
-    tbl.add_column("File", style="white", ratio=3, no_wrap=True)
-    tbl.add_column("Status", ratio=2, no_wrap=True)
-    tbl.add_column("Time", justify="right", width=8, no_wrap=True)
-    tbl.add_column("Size", justify="right", width=18, no_wrap=True)
-
-    shown = jobs[:40]
-    for j in shown:
-        sym = _SYMBOLS[j.state]
-        style = _STATUS_STYLE[j.state]
-
-        name = j.input_path.name
-        if len(name) > 35:
-            name = name[:32] + "..."
-
-        if j.state == JobState.DONE:
-            status = "done" + (" ⚠" if j.warnings else "")
-            time_str = f"{j.elapsed:.1f}s"
-            in_s = _fmt_size(j.input_size)
-            out_s = _fmt_size(j.output_size)
-            size_str = f"{in_s} → {out_s}" if in_s else out_s
-        elif j.state == JobState.RUNNING:
-            status = "converting…"
-            time_str = ""
-            size_str = _fmt_size(j.input_size)
-        elif j.state == JobState.FAILED:
-            status = (j.error or "error").splitlines()[0]
-            if len(status) > 30:
-                status = status[:27] + "..."
-            time_str = f"{j.elapsed:.1f}s"
-            size_str = ""
-        elif j.state == JobState.SKIPPED:
-            status = j.error or "skipped"
-            time_str = ""
-            size_str = ""
-        else:
-            status = "waiting"
-            time_str = ""
-            size_str = ""
-
-        tbl.add_row(sym, name, f"[{style}]{status}[/{style}]", time_str, size_str)
-
-    if len(jobs) > len(shown):
-        tbl.add_row("…", f"[dim]+{len(jobs) - len(shown)} more file(s)[/dim]", "", "", "")
-    return tbl
+def _build_display(jobs: list[Job], target_fmt: str, elapsed: float) -> Group:
+    """A progress bar plus the files that matter now: running, failed, then the latest finished."""
+    count = Counter(j.state for j in jobs)
+    finished = count[JobState.DONE] + count[JobState.FAILED] + count[JobState.SKIPPED]
+    table = RichTable(box=None, show_header=False, pad_edge=False, padding=(0, 2, 0, 0))
+    table.add_column(width=1, no_wrap=True)
+    table.add_column(ratio=3, no_wrap=True, overflow="ellipsis")
+    table.add_column(ratio=3, no_wrap=True, overflow="ellipsis", style="dim")
+    running = [j for j in jobs if j.state == JobState.RUNNING]
+    failed = [j for j in jobs if j.state == JobState.FAILED]
+    done = [j for j in jobs if j.state == JobState.DONE]
+    for j in [*done[-6:], *failed[-6:], *running[:12]]:
+        note = ("converting…" if j.state == JobState.RUNNING else (j.error or "failed").splitlines()[0] if j.state == JobState.FAILED
+                else f"{_fmt_size(j.input_size)} → {_fmt_size(j.output_size)}, {j.elapsed:.1f}s")
+        table.add_row(_SYMBOLS[j.state], Text(j.input_path.name), Text(note))
+    bar = RichTable.grid(padding=(0, 2, 0, 0))
+    failures = f"  [red]{count[JobState.FAILED]} failed[/red]" if count[JobState.FAILED] else ""
+    bar.add_row(ProgressBar(total=len(jobs), completed=finished, width=32), f"{finished} of {len(jobs)} → {target_fmt}  [dim]{elapsed:.0f}s[/dim]{failures}")
+    return Group(table, bar)
 
 
 def run_batch(
@@ -426,11 +440,7 @@ def run_batch(
     raw_cfg = cfg_mod.load_raw_config()[0]
 
     collisions = detect_collisions(jobs)
-    if collisions and if_exists == "overwrite" and not quiet:
-        console.print(
-            f"[warning]⚠ {len(collisions)} output filename collision(s) detected "
-            f"(e.g. {next(iter(collisions)).name}). Use --rename or --if-exists rename to avoid overwrites.[/warning]"
-        )
+    separate_outputs(jobs)
 
     convertible = [j for j in jobs if j.state == JobState.WAITING]
     result = BatchResult(
@@ -442,21 +452,19 @@ def run_batch(
 
     if not convertible:
         if not quiet:
-            console.print("[warning]No files to convert.[/warning]")
+            reasons = Counter(j.error for j in jobs)
+            console.print("[yellow]Nothing to convert.[/yellow]" + (f" {reasons.most_common(1)[0][0]}." if reasons else ""))
         return result
 
-    needed: set[str] = set()
+    # Files whose tool is missing fail on their own; the others still run.
+    lacking = {need for j in convertible for need in deps.missing_requirements(j.conv_path)}
+    if not quiet or assume_yes:
+        lacking = {n for n in lacking if n.startswith("pip ") or not deps.ensure(n, console, assume_yes=assume_yes)}
     for j in convertible:
-        needed.update(registry.required_binaries(j.conv_path))
-    if needed and not deps.ensure_all(sorted(needed), console, assume_yes=assume_yes):
-        if not quiet:
-            console.print("[error]✗ Required dependency not available — aborting batch.[/error]")
-        for j in convertible:
-            j.state = JobState.FAILED
-            j.error = "missing required dependency"
-        result.failed = len(convertible)
-        result.errors = [(j.input_path.name, j.error or "") for j in convertible]
-        return result
+        blocked = [n for n in deps.missing_requirements(j.conv_path) if n in lacking]
+        if blocked:
+            j.state, j.error = JobState.FAILED, f"needs {', '.join(blocked)}"
+    convertible = [j for j in convertible if j.state == JobState.WAITING]
 
     err_fh = None
     if error_log:
@@ -509,7 +517,7 @@ def run_batch(
             if not quiet:
                 console.print("\n[warning]Cancelling remaining batch jobs…[/warning]")
 
-    if quiet:
+    if quiet or not console.is_terminal:
         with ThreadPoolExecutor(max_workers=workers) as executor:
             _submit_and_track(executor)
     else:
@@ -546,23 +554,24 @@ def run_batch(
     ]
 
     if not quiet:
-        console.print()
-        parts = [
-            f"[green]✓ {result.converted} converted[/green]",
-            f"[red]✗ {result.failed} failed[/red]",
-        ]
-        if result.skipped:
-            parts.append(f"[yellow]⊘ {result.skipped} skipped[/yellow]")
-        if result.warnings:
-            parts.append(f"[yellow]⚠ {len(result.warnings)} warning(s)[/yellow]")
-        parts.append(f"[dim]⏱ {result.elapsed:.1f}s[/dim]")
-        console.print(Panel.fit("  ".join(parts), title="morph batch — complete", border_style="cyan"))
+        from rich.markup import escape
 
-        if result.errors:
-            grouped = Counter(err.splitlines()[0][:80] for _, err in result.errors)
-            console.print()
-            for msg, cnt in grouped.most_common(10):
-                prefix = f"({cnt}×) " if cnt > 1 else ""
-                console.print(f"  [red]✗[/red] {prefix}{msg}")
+        before = sum(j.input_size for j in jobs if j.state == JobState.DONE)
+        after = sum(j.output_size for j in jobs if j.state == JobState.DONE)
+        parts = [f"[green]✓ {result.converted} converted[/green]"]
+        if result.failed:
+            parts.append(f"[red]{result.failed} failed[/red]")
+        if result.skipped:
+            parts.append(f"[yellow]{result.skipped} skipped[/yellow]")
+        console.print("  ".join(parts) + f"  [dim]{_fmt_size(before)} → {_fmt_size(after)} · {result.elapsed:.1f}s[/dim]")
+        skipped = Counter(j.error or "" for j in jobs if j.state == JobState.SKIPPED)
+        for reason, cnt in skipped.most_common(3):
+            console.print(f"  [yellow]–[/yellow] {cnt} skipped: {escape(reason)}")
+        for name, err in result.errors[:10]:
+            console.print(f"  [red]✗[/red] {escape(name)}: {escape(err.splitlines()[0][:160])}")
+        if len(result.errors) > 10:
+            console.print(f"  [dim]and {len(result.errors) - 10} more; use --error-log to save them all[/dim]")
+        for warning, cnt in Counter(w for _, w in result.warnings).most_common(3):
+            console.print(f"  [yellow]![/yellow] {escape(warning)}" + (f" [dim]({cnt} files)[/dim]" if cnt > 1 else ""))
 
     return result

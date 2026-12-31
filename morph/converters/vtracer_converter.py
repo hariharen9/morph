@@ -4,8 +4,8 @@ converters/vtracer_converter.py — raster-to-SVG vectorization wrapper, powered
 
 from __future__ import annotations
 
+import tempfile
 from pathlib import Path
-from typing import Optional
 
 from ..registry import ConversionResult, OptionSpec, register
 
@@ -41,50 +41,28 @@ def _image_to_svg(
     path_precision: int = 2,
     **_options,
 ) -> ConversionResult:
-    import json
-    import subprocess
-    import sys
-    from ..context import record_command
+    from ..proc import run_worker
+    from .images import open_image
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "input_path": str(input_path),
-        "output_path": str(output_path),
-        "colormode": colormode,
-        "hierarchical": hierarchical,
-        "mode": mode,
-        "filter_speckle": filter_speckle,
-        "color_precision": color_precision,
-        "layer_difference": layer_difference,
-        "corner_threshold": corner_threshold,
-        "length_threshold": length_threshold,
-        "max_iterations": max_iterations,
-        "splice_threshold": splice_threshold,
-        "path_precision": path_precision,
-    }
-    runner = (
-        "import json, sys, vtracer\n"
-        "p = json.load(sys.stdin)\n"
-        "vtracer.convert_image_to_svg_py("
-        "p['input_path'], p['output_path'], p['colormode'], p['hierarchical'], "
-        "p['mode'], p['filter_speckle'], p['color_precision'], p['layer_difference'], "
-        "p['corner_threshold'], p['length_threshold'], p['max_iterations'], "
-        "p['splice_threshold'], p['path_precision'])\n"
-    )
-    record_command(["vtracer", str(input_path), str(output_path), f"--mode={mode}", f"--colormode={colormode}"])
-    result = subprocess.run(
-        [sys.executable, "-c", runner],
-        input=json.dumps(payload),
-        capture_output=True, text=True, timeout=180,
-    )
-    if result.returncode != 0:
-        raise RuntimeError(f"vtracer tracing failed:\n{result.stderr.strip()}")
-
+    with tempfile.TemporaryDirectory() as tmp:
+        # vtracer only reads a few formats and traces huge photos very slowly.
+        source = Path(tmp) / "in.png"
+        with open_image(input_path) as img:
+            img = img.convert("RGBA")
+            img.thumbnail((2400, 2400))
+            img.save(source)
+        run_worker("vtracer", {
+            "input": str(source), "output": str(output_path.resolve()), "colormode": colormode, "hierarchical": hierarchical,
+            "mode": mode, "filter_speckle": filter_speckle, "color_precision": color_precision, "layer_difference": layer_difference,
+            "corner_threshold": corner_threshold, "length_threshold": length_threshold, "max_iterations": max_iterations,
+            "splice_threshold": splice_threshold, "path_precision": path_precision,
+        }, timeout=300)
     return ConversionResult(output=output_path)
 
 
 # Register all common raster formats to SVG
-for src in ("png", "jpg", "jpeg", "webp", "bmp", "tiff", "gif"):
+for src in ("png", "jpg", "webp", "bmp", "tiff", "gif", "heic", "avif", "ico", "psd", "tga"):
     register(
         src,
         "svg",
@@ -94,6 +72,7 @@ for src in ("png", "jpg", "jpeg", "webp", "bmp", "tiff", "gif"):
         lossy=True,
         options=OPTIONS,
         intent="vectorize",
+        terminal=True,
         lossiness="visual_loss",
         caveats=("raster-to-vector tracing approximates shapes/colors",),
     )(_image_to_svg)

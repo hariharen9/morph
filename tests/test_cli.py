@@ -9,8 +9,8 @@ def test_formats_command():
     result = runner.invoke(app, ["formats"])
     assert result.exit_code == 0
     assert "morph" in result.stdout
-    assert "document" in result.stdout
-    assert "video" in result.stdout
+    assert "Documents" in result.stdout
+    assert "docx" in result.stdout and "mp4" in result.stdout
 
 
 def test_deps_command():
@@ -32,8 +32,7 @@ def test_convert_unsupported_path():
     assert result.exit_code != 0
 
 def test_config_command(monkeypatch, tmp_path):
-    # Mock home directory to prevent overwriting real user config
-    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.setenv("MORPH_HOME", str(tmp_path))
     
     # 1. First run generates the file
     result = runner.invoke(app, ["config"])

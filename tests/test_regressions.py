@@ -160,7 +160,7 @@ def test_engine_fails_when_converter_writes_no_output(tmp_path):
     assert plan is not None
     plan.path = [dataclasses.replace(plan.path[0], func=lambda i, o, **kw: ConversionResult(output=o))]
 
-    report = engine.execute_plan(plan, record_history=False, raw_config={})
+    report = engine.execute_plan(plan, record_history=False, raw_config={}, fallback=False)
 
     assert not report.success
     assert "no output" in report.error

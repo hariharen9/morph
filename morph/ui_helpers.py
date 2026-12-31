@@ -8,7 +8,6 @@ from __future__ import annotations
 import platform
 import subprocess
 from datetime import datetime
-from pathlib import Path
 from typing import Any, Callable, Optional
 
 from . import deps
@@ -53,6 +52,34 @@ def lossiness_label(lossiness: str) -> str:
         "metadata_loss": "metadata loss",
         "visual_loss": "lossy (visual)",
         "structural_loss": "lossy (structural)",
+    }.get(lossiness, lossiness)
+
+
+_BACKEND_NAMES = {
+    "msoffice": "Microsoft Office", "libreoffice": "LibreOffice", "pandoc": "Pandoc", "pandoc+weasyprint": "Pandoc and WeasyPrint",
+    "weasyprint": "WeasyPrint", "latex": "LaTeX", "tex": "LaTeX", "browser": "Chrome or Edge", "ffmpeg": "FFmpeg", "tesseract": "Tesseract OCR",
+    "whisper": "Whisper", "system-voice": "the system voice", "blender": "Blender", "calibre": "calibre", "native": "morph", "pillow": "Pillow",
+    "pymupdf": "MuPDF", "pdf2docx": "pdf2docx", "excel": "morph", "excel-styled": "morph", "img2pdf": "morph", "cairosvg": "Cairo",
+    "soffice": "LibreOffice", "ebook-convert": "calibre", "gtk3": "GTK (for WeasyPrint)", "jupyter": "Jupyter", "nbconvert": "nbconvert",
+}
+
+
+def tool_name(backend: str) -> str:
+    """The name people know a converter or tool by."""
+    return _BACKEND_NAMES.get(backend, backend)
+
+
+def tools_used(path: list[ConverterSpec]) -> str:
+    return ", ".join(dict.fromkeys(tool_name(s.backend) for s in path))
+
+
+def quality_label(lossiness: str) -> str:
+    """What a route keeps, in plain words."""
+    return {
+        "lossless": "nothing lost",
+        "metadata_loss": "small details may be lost",
+        "visual_loss": "may look different",
+        "structural_loss": "keeps the main content only",
     }.get(lossiness, lossiness)
 
 
@@ -143,22 +170,8 @@ def run_install_argv(
 
 
 def delete_undo_targets(include_modified: bool = False) -> tuple[int, int, int]:
-    """Execute safe undo using morph.history. Returns (deleted, modified_kept, total_entries)."""
+    """Undo the last operation. Returns (files removed or restored, changed files kept, history entries)."""
     from . import history as hist_mod
 
-    entries = hist_mod.peek_last_operation()
-    if not entries:
-        return (0, 0, 0)
-    plan = hist_mod.plan_undo(entries)
-    targets = list(plan["deletable"]) + (list(plan["modified"]) if include_modified else [])
-    deleted = 0
-    for p in targets:
-        try:
-            if p.exists():
-                p.unlink()
-                deleted += 1
-        except OSError:
-            pass
-    hist_mod.pop_last_operation()
-    modified_kept = 0 if include_modified else len(plan["modified"])
-    return (deleted, modified_kept, len(entries))
+    result = hist_mod.undo_last(include_modified=include_modified)
+    return (len(result.deleted) + len(result.restored), len(result.kept_modified), len(result.entries))

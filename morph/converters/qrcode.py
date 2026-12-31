@@ -18,8 +18,8 @@ Requires:
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
 
+from ..context import InputProblem
 from ..registry import ConversionResult, OptionSpec, register
 
 # ── options ───────────────────────────────────────────────────────────────
@@ -79,7 +79,9 @@ def _txt_to_qr(
 ) -> ConversionResult:
     qrcode = _require_qrcode()
 
-    text = input_path.read_text(encoding="utf-8").strip()
+    text = input_path.read_text(encoding="utf-8-sig").strip()
+    if len(text.encode("utf-8")) > 2300:
+        raise InputProblem("That is too much text for a QR code (the limit is about 2,300 characters).")
 
     ec_map = {
         "L": qrcode.constants.ERROR_CORRECT_L,
@@ -124,11 +126,12 @@ def _img_to_decoded(
     output_path: Path,
     **_options,
 ) -> ConversionResult:
-    from PIL import Image
+    from .images import open_image
+
     pyzbar = _require_pyzbar()
 
-    img = Image.open(input_path)
-    codes = pyzbar.decode(img)
+    with open_image(input_path) as img:
+        codes = pyzbar.decode(img.convert("L"))
 
     if not codes:
         raise RuntimeError(
@@ -140,7 +143,7 @@ def _img_to_decoded(
     for code in codes:
         data = code.data.decode("utf-8", errors="replace")
         kind = code.type
-        results.append(f"[{kind}] {data}")
+        results.append(data if kind == "QRCODE" else f"[{kind}] {data}")
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text("\n".join(results), encoding="utf-8")
@@ -150,7 +153,7 @@ def _img_to_decoded(
 # ── registration ──────────────────────────────────────────────────────────
 
 # txt → png/jpg  (generate QR from text/URL content)
-for _dst in ("png", "jpg"):
+for _dst in ("png", "jpg", "webp", "gif", "bmp"):
     register(
         "txt", _dst,
         backend="qrcode",
@@ -160,12 +163,13 @@ for _dst in ("png", "jpg"):
         options=_GEN_OPTIONS,
         intent="qr",
         priority=10,
+        auto=False,
         lossiness="lossless",
         caveats=("encodes text content into a QR code image",),
     )(_txt_to_qr)
 
 # Raster images → txt  (decode QR / barcode — coexists with OCR via intent="qr")
-_DECODABLE = ["png", "jpg", "jpeg", "webp", "bmp", "tiff", "gif"]
+_DECODABLE = ["png", "jpg", "webp", "bmp", "tiff", "gif", "heic", "avif"]
 for _src in _DECODABLE:
     register(
         _src, "txt",
@@ -175,6 +179,7 @@ for _src in _DECODABLE:
         lossy=True,
         intent="qr",
         priority=10,
+        auto=False,
         lossiness="structural_loss",
         caveats=("decodes QR/barcodes only; use --intent ocr for text recognition",),
     )(_img_to_decoded)

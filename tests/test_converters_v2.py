@@ -27,22 +27,18 @@ def test_ocr_and_qrcode_both_exist_and_selectable():
     assert registry.find_path("png", "txt")[0].backend == "tesseract"
 
 
-def test_documents_txt_caveat_and_page_count_regex():
-    from morph.converters.documents import _count_pdf_pages
-    spec = registry.direct("txt", "md")
-    assert spec is not None and any("markdown reader" in c for c in spec.caveats)
+def test_pdf_pages_are_counted(tmp_path):
+    import fitz
+    from morph.converters.documents import count_pages
 
-    # Synthetic bytes where /Type /Pages must NOT be counted as a page
-    import tempfile
-    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as f:
-        f.write(b"%PDF-1.4\n1 0 obj << /Type /Pages /Count 2 >> endobj\n"
-                b"2 0 obj << /Type /Page >> endobj\n"
-                b"3 0 obj << /Type/Page >> endobj\n")
-        p = Path(f.name)
-    try:
-        assert _count_pdf_pages(p) == 2
-    finally:
-        p.unlink(missing_ok=True)
+    pdf = tmp_path / "two.pdf"
+    doc = fitz.open()
+    doc.new_page()
+    doc.new_page()
+    doc.save(str(pdf))
+    doc.close()
+
+    assert count_pages(pdf) == 2
 
 
 def test_csv_to_xlsx_preserves_01_ints_and_sanitizes_sheet_name(tmp_path):
@@ -98,7 +94,7 @@ def test_archive_zip_slip_blocked(tmp_path):
 
 
 def test_sqlite_special_characters_in_path(tmp_path):
-    from morph.converters.pandas_extra import csv_to_sqlite, sqlite_to_csv
+    from morph.converters.tabular import convert_table
 
     sub = tmp_path / "dir #1 with spaces"
     sub.mkdir()
@@ -107,9 +103,9 @@ def test_sqlite_special_characters_in_path(tmp_path):
     db_path = sub / "test?db.sqlite" if False else sub / "test#db.sqlite"
     csv_out = sub / "back.csv"
 
-    csv_to_sqlite(csv_in, db_path, table="items")
+    convert_table(csv_in, db_path, src="csv", dst="sqlite", table="items")
     assert db_path.exists()
-    sqlite_to_csv(db_path, csv_out, table="items")
+    convert_table(db_path, csv_out, src="sqlite", dst="csv", table="items")
     df = pd.read_csv(csv_out)
     assert len(df) == 2
 

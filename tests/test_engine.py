@@ -99,7 +99,7 @@ def test_engine_atomic_write_and_warnings(tmp_path, monkeypatch):
     plan.path = [dataclasses.replace(plan.path[0], func=custom_fail)]
 
     events = []
-    report = engine.execute_plan(plan, on_event=events.append, record_history=True)
+    report = engine.execute_plan(plan, on_event=events.append, record_history=True, fallback=False)
     assert not report.success
     assert not out.exists()  # atomic temp file cleaned up!
     assert any(e.kind == "finished" for e in events)

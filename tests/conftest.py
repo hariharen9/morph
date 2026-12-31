@@ -4,6 +4,17 @@ from pathlib import Path
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def private_home(tmp_path_factory, monkeypatch):
+    """Keep tests away from the user's own history and settings."""
+    from morph import history
+
+    home = tmp_path_factory.mktemp("home")
+    monkeypatch.setenv("MORPH_HOME", str(home))
+    monkeypatch.setattr(history, "HISTORY_FILE", home / ".morph_history.jsonl")
+    return home
+
+
 @pytest.fixture
 def dummy_files(tmp_path):
     """Provides a bunch of dummy files in a temporary directory for tests to use."""
